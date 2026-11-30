@@ -1,0 +1,34 @@
+# Private credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Node.js
+node_modules/
+dist/
+
+# Python
+.venv/
+.venv312/
+venv/
+__pycache__/
+*.pyc
+
+# Hardhat generated files
+artifacts/
+cache/
+coverage/
+
+# Local settings
+.vscode/
+
+# Backup files
+*.bak
+*.backup.json
+benchmark-backup/
+
+# Operating system
+.DS_Store
+Thumbs.db

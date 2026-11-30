@@ -2,10 +2,18 @@
 import { useEffect, useState } from 'react'
 import { BrowserProvider, Contract, isAddress } from 'ethers'
 import contractArtifact from './contract/OrganicFoodTraceability.json'
+import BatchQRCode from './BatchQRCode'
+import BatchMetadataEditor, { BatchMetadataView, BatchMetadataSummary, fetchBatchMetadata, saveSignedMetadata, imageSha256 } from './BatchMetadata'
+import PublicConsumer from './PublicConsumer'
+import { CertifierReview, submitFarmerCertificate, CertificateUploadRetry } from './CertificateWorkflow'
+import BlockchainExplorer from './BlockchainExplorer'
+import ProcessingStage from './ProcessingStage'
+import { PROCESSING_ADDRESS, PROCESSING_ABI, processingConfigured } from './processingConfig.js'
+import { participantName, saveParticipantName, walletDisplay, loadParticipantNames } from './participantNames'
+import { CONTRACT_ADDRESS, CHAIN_ID, NETWORK_NAME } from './sepoliaConfig'
+import { anchorShipment, hashShipment, shipmentIntegrityConfigured, verifyShipmentIntegrity } from './shipmentIntegrity.js'
 import './App.css'
 
-const CONTRACT_ADDRESS = '0x5FbDB2315678afecb367f032d93F642f64180aa3'
-const CHAIN_ID = 31337n
 const STAGES = ['Farmer', 'Distributor', 'Retailer']
 
 const abi = contractArtifact.abi
@@ -169,12 +177,27 @@ function App() {
 
   const [values, setValues] = useState({})
   const [nextBatchId, setNextBatchId] = useState(null)
+  const [newFarmLocation, setNewFarmLocation] = useState('')
+  const [newBatchQuantityKg, setNewBatchQuantityKg] = useState('')
+  const [newFarmDescription, setNewFarmDescription] = useState('')
+  const [newFarmImage, setNewFarmImage] = useState(null)
+  const [newCertificatePdf, setNewCertificatePdf] = useState(null)
+  const [farmRetryBatchId, setFarmRetryBatchId] = useState('')
+  const [certificateRetryBatchId, setCertificateRetryBatchId] = useState('')
+  
 
   const [roleAddress, setRoleAddress] = useState('')
+  const [roleDisplayName, setRoleDisplayName] = useState('')
+  const [nameAddress, setNameAddress] = useState('')
+  const [nameValue, setNameValue] = useState('')
+  const [explorerBatchId, setExplorerBatchId] = useState('')
   const [roleType, setRoleType] = useState('DISTRIBUTOR_ROLE')
+  const [processingAdmin, setProcessingAdmin] = useState(false)
 
   const [transferId, setTransferId] = useState('')
   const [recipientAddress, setRecipientAddress] = useState('')
+  const [transferShipment, setTransferShipment] = useState({ shipmentId: '', source: '', destination: '', transporter: '', dispatchTime: '', arrivalTime: '' })
+  const [shipmentTransferStatus, setShipmentTransferStatus] = useState('')
 
   const [searchId, setSearchId] = useState('')
   const [batch, setBatch] = useState(null)
@@ -200,6 +223,12 @@ function App() {
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [activeView, setActiveView] = useState(() => new URLSearchParams(window.location.search).get('consumer') === '1' ? 'consumer' : 'overview')
+  const [initialConsumerId] = useState(() => new URLSearchParams(window.location.search).get('batch') || '')
+
+  useEffect(() => {
+    loadParticipantNames().catch(err => console.warn('MongoDB names unavailable:', err.message))
+  }, [])
 
   useEffect(() => {
     if (!window.ethereum) return
@@ -232,6 +261,7 @@ function App() {
     setLoading(true)
     setAccount('')
     setContract(null)
+    setProcessingAdmin(false)
     setBatch(null)
     setCertificateDetails(null)
     setVerification(null)
@@ -247,13 +277,13 @@ function App() {
       const network = await provider.getNetwork()
 
       if (network.chainId !== CHAIN_ID) {
-        throw new Error('Select Hardhat Local, chain ID 31337.')
+        throw new Error('Please select Sepolia (chain ID 11155111) in MetaMask.')
       }
 
       const code = await provider.getCode(CONTRACT_ADDRESS)
 
       if (code === '0x') {
-        throw new Error('Contract not deployed. Start Hardhat and redeploy.')
+        throw new Error('OrganicTrace contract not found on Sepolia. Check the contract address.')
       }
 
       const signer = await provider.getSigner()
@@ -298,6 +328,17 @@ function App() {
       setAccount(walletAddress)
       setContract(foodContract)
       setRoles({ admin, farmer, distributor, retailer, certifier })
+      if (processingConfigured) {
+        try {
+          const processorContract = new Contract(PROCESSING_ADDRESS, PROCESSING_ABI, signer)
+          const deployedCode = await provider.getCode(PROCESSING_ADDRESS)
+          if (deployedCode !== '0x' && (await processorContract.foodTraceability()).toLowerCase() === CONTRACT_ADDRESS.toLowerCase()) {
+            setProcessingAdmin(await processorContract.hasRole(await processorContract.DEFAULT_ADMIN_ROLE(), walletAddress))
+          }
+        } catch (processingError) {
+          console.warn('Processing Admin role could not be loaded:', processingError)
+        }
+      }
       setNextBatchId(nextId.toString())
 
       setMessage('Wallet and smart contract connected successfully!')
@@ -308,13 +349,28 @@ function App() {
     }
   }
 
+  async function saveNameLabel(event) {
+    event.preventDefault()
+    try {
+      setLoading(true)
+      await saveParticipantName(nameAddress.trim(), nameValue)
+      setError('')
+      setMessage('Participant name saved to MongoDB Atlas.')
+    } catch (err) { showError(err) } finally { setLoading(false) }
+  }
+
+  function openBatchExplorer(id) {
+    setExplorerBatchId(String(id))
+    setActiveView('explorer')
+  }
+
   async function grantRole(event) {
     event.preventDefault()
     setError('')
     setMessage('')
 
-    if (!contract || !roles.admin) {
-      setError('Only the administrator can grant roles.')
+    if (!contract || (roleType === 'PROCESSOR_ROLE' ? !processingAdmin : !roles.admin)) {
+      setError('The connected wallet is not an administrator of the selected contract.')
       return
     }
 
@@ -323,15 +379,45 @@ function App() {
       return
     }
 
+    if (!roleDisplayName.trim()) {
+      setError('Participant name is required before granting a role.')
+      return
+    }
+
     setLoading(true)
 
     try {
       const selectedRole = roleType
       const address = roleAddress.trim()
+      if (selectedRole === 'PROCESSOR_ROLE') {
+        if (!processingConfigured) throw new Error('Processing contract is not configured.')
+        const processorContract = new Contract(PROCESSING_ADDRESS, PROCESSING_ABI, await new BrowserProvider(window.ethereum).getSigner())
+        const adminRole = await processorContract.DEFAULT_ADMIN_ROLE()
+        if (!(await processorContract.hasRole(adminRole, account))) throw new Error('Only the Processing contract Admin can grant Processor roles.')
+        const processorRole = await processorContract.PROCESSOR_ROLE()
+        let newlyGranted = false
+        if (!(await processorContract.hasRole(processorRole, address))) {
+          const tx = await processorContract.grantRole(processorRole, address)
+          setMessage('Waiting for Processor role confirmation...')
+          const receipt = await tx.wait()
+          if (receipt.status !== 1) throw new Error('Processor role transaction failed.')
+          newlyGranted = true
+        }
+        try {
+          await saveParticipantName(address, roleDisplayName)
+          setMessage(newlyGranted ? 'Processor role granted; participant name saved.' : 'Processor already approved; participant name saved.')
+        } catch (nameError) {
+          setMessage((newlyGranted ? 'Processor role granted' : 'Processor already approved') + ', but participant name was not saved: ' + nameError.message)
+        }
+        setRoleDisplayName('')
+        setRoleAddress('')
+        return
+      }
       const role = await contract[selectedRole]()
 
       if (await contract.hasRole(role, address)) {
-        setMessage('This wallet already has the selected role.')
+        await saveParticipantName(address, roleDisplayName)
+        setMessage('Role already granted. Participant name saved in MongoDB.')
         return
       }
 
@@ -344,7 +430,13 @@ function App() {
         throw new Error('Role transaction failed.')
       }
 
-      setMessage('Role granted successfully!')
+      try {
+        await saveParticipantName(address, roleDisplayName)
+        setMessage('Role granted successfully! Participant name saved in MongoDB.')
+      } catch (saveError) {
+        setMessage('Role granted on-chain, but participant name was NOT saved in MongoDB: ' + saveError.message)
+      }
+      setRoleDisplayName('')
       setRoleAddress('')
 
       if (address.toLowerCase() === account.toLowerCase()) {
@@ -377,6 +469,10 @@ function App() {
     setLoading(true)
 
     try {
+      const parsedBatchQuantity = Number(newBatchQuantityKg)
+      if (!newBatchQuantityKg.trim() || !Number.isFinite(parsedBatchQuantity) || parsedBatchQuantity <= 0 || parsedBatchQuantity > 1e12) throw new Error('Enter a positive batch quantity in kg.')
+      if (newFarmImage && (!['image/jpeg', 'image/png', 'image/webp'].includes(newFarmImage.type) || newFarmImage.size > 5 * 1024 * 1024)) throw new Error('Choose a JPG, PNG or WebP product image up to 5 MB.')
+      if (newCertificatePdf && (newCertificatePdf.type !== 'application/pdf' && !newCertificatePdf.name.toLowerCase().endsWith('.pdf') || newCertificatePdf.size > 10 * 1024 * 1024)) throw new Error('Choose a certificate PDF up to 10 MB.')
       const args = registrationInputs.map((input, index) =>
         convertInput(input, values[index] || '')
       )
@@ -390,11 +486,58 @@ function App() {
         throw new Error('Batch registration failed.')
       }
 
-      setNextBatchId((await contract.nextBatchId()).toString())
+      // Derive this batch ID from this confirmed transaction's event, rather
+      // than nextBatchId - 1 (which can be wrong if another farmer registers
+      // a batch before our counter read finishes).
+      let createdId = null
+      for (const log of receipt.logs || []) {
+        try {
+          if (log.address?.toLowerCase() !== CONTRACT_ADDRESS.toLowerCase()) continue
+          const parsed = contract.interface.parseLog(log)
+          if (parsed?.name === 'BatchRegistered') {
+            createdId = BigInt(parsed.args.batchId ?? parsed.args[0])
+            break
+          }
+        } catch { /* Ignore logs unrelated to this contract's registration. */ }
+      }
+      if (createdId === null) {
+        throw new Error(`Registration transaction ${receipt.hash} succeeded, but its batch ID could not be read. Do not register another batch; inspect this transaction on Sepolia Etherscan.`)
+      }
+      const updatedNextId = await contract.nextBatchId()
+      setNextBatchId(updatedNextId.toString())
       setValues({})
-      setBatch(null)
+      setSearchId(createdId.toString())
+      setBatch(await loadBatch(createdId))
 
-      setMessage(`Food batch registered successfully! Transaction: ${tx.hash}`)
+      setFarmRetryBatchId('')
+      setCertificateRetryBatchId('')
+      const warnings = []
+      try {
+        await saveSignedMetadata(createdId.toString(), 'farm', {
+          farmLocation: newFarmLocation,
+          description: newFarmDescription,
+          quantityKg: parsedBatchQuantity,
+          imageHash: newFarmImage ? await imageSha256(newFarmImage) : ''
+        }, newFarmImage)
+        setNewFarmLocation(''); setNewFarmDescription(''); setNewBatchQuantityKg(''); setNewFarmImage(null)
+      } catch (detailsError) {
+        setFarmRetryBatchId(createdId.toString())
+        warnings.push(`Farm details not saved: ${detailsError.message}`)
+      }
+      const certificateWasSelected = !!newCertificatePdf
+      if (newCertificatePdf) {
+        try {
+          await submitFarmerCertificate(createdId.toString(), newCertificatePdf)
+          setNewCertificatePdf(null)
+        } catch (certificateError) {
+          setCertificateRetryBatchId(createdId.toString())
+          warnings.push(`Certificate not submitted: ${certificateError.message}`)
+        }
+      }
+      setMessage(warnings.length
+        ? `Batch #${createdId} registered on Sepolia. ${warnings.join(' | ')} Do not register a duplicate batch; use the recovery form below.`
+        : `Batch #${createdId} registered. Farm details saved${certificateWasSelected ? ' and certificate submitted for review' : ''}.`)
+
     } catch (err) {
       showError(err)
     } finally {
@@ -454,85 +597,148 @@ function App() {
     event.preventDefault()
     setError('')
     setMessage('')
+    setShipmentTransferStatus('')
     setLoading(true)
 
+    let shipmentSaved = false
+    let shipmentAnchored = false
+    let transferConfirmed = false
     try {
-      if (!contract || !account) {
-        throw new Error('Connect MetaMask first.')
-      }
-
-      if (!/^[1-9]\d*$/.test(transferId.trim())) {
-        throw new Error('Enter a valid batch ID.')
-      }
-
-      if (!isAddress(recipientAddress.trim())) {
-        throw new Error('Enter a valid recipient address.')
-      }
+      if (!contract || !account) throw new Error('Connect MetaMask first.')
+      if (!/^[1-9]\d*$/.test(transferId.trim())) throw new Error('Enter a valid Batch ID.')
+      if (!isAddress(recipientAddress.trim())) throw new Error('Enter a valid recipient address.')
 
       const id = BigInt(transferId.trim())
+      const batchId = id.toString()
       const existing = await loadBatch(id)
-
       if (existing.currentHolder.toLowerCase() !== account.toLowerCase()) {
-        throw new Error('You are not the current holder of this batch.')
+        throw new Error('Only the current on-chain holder can record shipment information and transfer this batch.')
       }
-
       let requiredRole
-
       if (existing.stage === 'Farmer') {
         if (!roles.farmer) throw new Error('You need the Farmer role.')
         requiredRole = await contract.DISTRIBUTOR_ROLE()
       } else if (existing.stage === 'Distributor') {
-        if (!roles.distributor) {
-          throw new Error('You need the Distributor role.')
-        }
+        if (!roles.distributor) throw new Error('You need the Distributor role.')
         requiredRole = await contract.RETAILER_ROLE()
       } else {
-        throw new Error('Batch is already at the Retailer stage.')
+        throw new Error('This batch is already at the Retailer stage.')
       }
-
       if (!await contract.hasRole(requiredRole, recipientAddress.trim())) {
-        throw new Error('Recipient does not have the required role.')
+        throw new Error('The recipient does not have the required next-stage role.')
       }
-
       if (!transferFunction || transferFunction.inputs.length !== 2) {
         throw new Error('Unexpected transferBatch ABI.')
       }
 
-      const idPosition = transferFunction.inputs.findIndex(
-        input => input.type.startsWith('uint')
-      )
-
-      const addressPosition = transferFunction.inputs.findIndex(
-        input => input.type === 'address'
-      )
-
-      if (idPosition < 0 || addressPosition < 0) {
-        throw new Error('Unexpected transferBatch parameters.')
+      const payload = Object.fromEntries(Object.entries(transferShipment).map(([key, value]) => [key, value.trim()]))
+      for (const key of ['shipmentId', 'source', 'destination', 'transporter', 'dispatchTime']) {
+        if (!payload[key]) throw new Error(`Enter shipment ${key.replace(/([A-Z])/g, ' $1').toLowerCase()}.`)
+      }
+      if (payload.arrivalTime && payload.arrivalTime < payload.dispatchTime) {
+        throw new Error('Arrival time cannot be before dispatch time.')
       }
 
+      const metadata = await fetchBatchMetadata(batchId)
+      if (!(Number(metadata.details?.quantityKg) > 0)) {
+        throw new Error('Original batch quantity is missing. The Farmer must save it first.')
+      }
+
+      // If an earlier attempt saved successfully, don't create a duplicate.
+      // Reuse the record ONLY when its signed fields, signer and stage match.
+      const saved = (metadata.details?.shipments || []).find(s => s.shipmentId === payload.shipmentId)
+      if (saved) {
+        const matches = ['shipmentId', 'source', 'destination', 'transporter', 'dispatchTime', 'arrivalTime']
+          .every(key => (saved[key] || '') === (payload[key] || ''))
+        if (!matches || saved.recordedBy?.toLowerCase() !== account.toLowerCase() || Number(saved.custodyStageAtRecording) !== STAGES.indexOf(existing.stage)) {
+          throw new Error('This Shipment ID belongs to another shipment. Use a unique Shipment ID.')
+        }
+        shipmentSaved = true
+        setShipmentTransferStatus('Matching shipment already recorded. Checking its integrity before transfer.')
+      } else {
+        setMessage('Step 1 of 3: Sign and save shipment details...')
+        await saveSignedMetadata(batchId, 'shipment', payload, null)
+        shipmentSaved = true
+        setShipmentTransferStatus('Shipment details saved. Checking blockchain integrity...')
+      }
+
+      // CRITICAL: Hash the actual saved record, NOT the pre-save form.
+      // The backend supplies quantity/unit, so hashing payload here would differ.
+      const reread = await fetchBatchMetadata(batchId)
+      const persisted = (reread.details?.shipments || []).find(s => s.shipmentId === payload.shipmentId)
+      if (!persisted) throw new Error('Shipment was saved but could not be retrieved. Do not transfer yet; retry.')
+      if (persisted.recordedBy?.toLowerCase() !== account.toLowerCase()) throw new Error('Unexpected shipment signer.')
+      if (Number(persisted.custodyStageAtRecording) !== STAGES.indexOf(existing.stage)) throw new Error('Shipment custody stage has changed.')
+      if (['shipmentId', 'source', 'destination', 'transporter', 'dispatchTime', 'arrivalTime']
+        .some(key => (persisted[key] || '') !== (payload[key] || ''))) throw new Error('Saved shipment differs from submitted details.')
+      if (Number(persisted.quantity) !== Number(metadata.details.quantityKg) || persisted.unit !== 'kg') {
+        throw new Error('Saved shipment quantity or unit is inconsistent with the registered batch.')
+      }
+      const digest = hashShipment(persisted, batchId)
+      if (persisted.shipmentHash && persisted.shipmentHash.toLowerCase() !== digest.toLowerCase()) {
+        throw new Error('Shipment hash differs from the backend hash. No blockchain transfer was made.')
+      }
+
+      // Only anchor when a real deployed ShipmentIntegrity address has been configured.
+      // With no configuration, retain the previous off-chain workflow; never imply verification.
+      if (shipmentIntegrityConfigured) {
+        setMessage('Step 2 of 3: Verify or anchor shipment on Sepolia...')
+        const current = await verifyShipmentIntegrity(batchId, persisted)
+        if (current.status === 'modified') {
+          throw new Error('An on-chain hash already exists but differs from this shipment. Transfer stopped.')
+        }
+        if (current.status === 'verified') {
+          shipmentAnchored = true
+          setShipmentTransferStatus('Existing shipment hash verified. Continuing with transfer.')
+        } else if (current.status === 'not-anchored') {
+          setShipmentTransferStatus('Confirm the shipment integrity transaction in MetaMask.')
+          await anchorShipment(batchId, persisted)
+          shipmentAnchored = true
+          const confirmed = await verifyShipmentIntegrity(batchId, persisted)
+          if (confirmed.status !== 'verified') {
+            throw new Error('Shipment transaction was submitted, but verification is not yet confirmed. Retry without changing the Shipment ID.')
+          }
+          setShipmentTransferStatus('Shipment integrity verified. Ownership transfer is next.')
+        } else {
+          throw new Error('Cannot verify shipment integrity: ' + (current.error || current.status) + '. Transfer stopped.')
+        }
+      } else {
+        setShipmentTransferStatus('Shipment recorded. Blockchain integrity anchoring is not configured.')
+      }
+
+      // A holder can anchor only BEFORE they transfer custody.
       const args = new Array(2)
+      const idPosition = transferFunction.inputs.findIndex(input => input.type.startsWith('uint'))
+      const addressPosition = transferFunction.inputs.findIndex(input => input.type === 'address')
+      if (idPosition < 0 || addressPosition < 0) throw new Error('Unexpected transferBatch parameters.')
       args[idPosition] = id
       args[addressPosition] = recipientAddress.trim()
-
+      setMessage(shipmentIntegrityConfigured ? 'Step 3 of 3: Confirm ownership transfer in MetaMask...' : 'Confirm ownership transfer in MetaMask...')
       const tx = await contract.transferBatch(...args)
-      setMessage('Waiting for transfer confirmation...')
-
       const receipt = await tx.wait()
-
-      if (receipt.status !== 1) {
-        throw new Error('Transfer failed.')
-      }
-
+      if (receipt.status !== 1) throw new Error('Blockchain transfer failed.')
+      transferConfirmed = true
       const updated = await loadBatch(id)
-
       setBatch(updated)
-      setSearchId(id.toString())
+      setSearchId(batchId)
       setTransferId('')
       setRecipientAddress('')
-
-      setMessage(`Batch #${id} transferred successfully to ${updated.stage}!`)
+      setTransferShipment({ shipmentId: '', source: '', destination: '', transporter: '', dispatchTime: '', arrivalTime: '' })
+      setShipmentTransferStatus('')
+      setMessage(shipmentAnchored
+        ? `Shipment integrity verified and Batch #${batchId} transferred successfully to ${updated.stage}!`
+        : `Shipment recorded and Batch #${batchId} transferred successfully to ${updated.stage}. Shipment is not blockchain-integrity verified.`)
     } catch (err) {
-      showError(err)
+      if (shipmentSaved && !transferConfirmed) {
+        console.error('Shipment saved but transfer incomplete:', err)
+        setMessage('')
+        setShipmentTransferStatus(shipmentAnchored
+          ? 'Shipment integrity anchored, but ownership was NOT transferred. Keep the same Shipment ID and retry.'
+          : 'Shipment saved, but ownership was NOT transferred. Keep the same Shipment ID and retry.')
+        setError(err.shortMessage || err.reason || err.message || 'Shipment anchoring or transfer failed.')
+      } else {
+        showError(err)
+      }
     } finally {
       setLoading(false)
     }
@@ -590,7 +796,7 @@ function App() {
       const formData = new FormData()
       formData.append('file', certificateFile)
 
-      const response = await fetch('http://127.0.0.1:3001/upload', {
+      const response = await fetch(`${(import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '' : 'http://127.0.0.1:3001')).replace(/\/$/, '')}/upload`, {
         method: 'POST',
         body: formData
       })
@@ -848,498 +1054,315 @@ function App() {
     }
   }
 
+  const sectionTitles = {
+    overview: ['Overview', 'Everything you need, in one simple workspace.'],
+    batches: ['Food batches', 'Register a product and look up its current details.'],
+    transfers: ['Supply chain transfers', 'Move food between authorised wallets.'],
+    processing: ['Processing facility', 'Verified processing records on Sepolia.'],
+    certificates: ['Certificates', 'Farmer submission and certifier review.'],
+    admin: ['Manage permissions', 'Choose who can take part in your supply chain.'],
+    consumer: ['Consumer verification', 'Public product history and certificates — no MetaMask required.'],
+    explorer: ['Blockchain explorer', 'Explore Sepolia blocks, transactions and product histories.']
+  }
+
+  const navigation = [
+    { id: 'overview', title: 'Overview', glyph: '◫' },
+    { id: 'batches', title: 'Food batches', glyph: '▤' },
+    { id: 'transfers', title: 'Transfers', glyph: '⇄' },
+    { id: 'processing', title: 'Processing', glyph: '▤' },
+    { id: 'certificates', title: 'Certificates', glyph: '◇' },
+    { id: 'admin', title: 'Permissions', glyph: '⚙' },
+    { id: 'consumer', title: 'Consumer', glyph: '▦' },
+    { id: 'explorer', title: 'Blockchain', glyph: '▣' }
+  ]
+
   return (
     <div className="app">
       <header className="header">
-        <h2>OrganicTrace</h2>
-        <span>Blockchain Food Traceability</span>
+        <div className="header-inner">
+          <button className="brand" type="button" onClick={() => setActiveView('overview')}>
+            <span className="brand-mark" aria-hidden="true">✳</span>
+            <span className="brand-copy"><strong>OrganicTrace</strong><small>Food traceability platform</small></span>
+          </button>
+          <div className="header-actions">
+            <span className="network-pill"><span className="signal-dot" /> {NETWORK_NAME}</span>
+            {(activeView === 'consumer' || activeView === 'explorer') ? <span className="public-pill">Public view · No wallet needed</span> : <button type="button" className="wallet-button" onClick={connectWallet} disabled={loading}>
+              <span aria-hidden="true">◈</span>
+              {account ? `${account.slice(0, 6)}...${account.slice(-4)}` : 'Connect MetaMask'}
+            </button>}
+          </div>
+        </div>
       </header>
 
-      <main>
-        <section className="welcome">
-          <h1>Organic Food Traceability System</h1>
-
-          <p>
-            Track organic food from the farmer to the retailer
-            using blockchain technology.
-          </p>
-
-          <button type="button" onClick={connectWallet} disabled={loading}>
-            {account
-              ? `${account.slice(0, 6)}...${account.slice(-4)}`
-              : 'Connect MetaMask'}
-          </button>
-
-          {account && (
-            <p className="success-message">
-              Contract connected |
-              Admin: {roles.admin ? 'Yes' : 'No'} |
-              Farmer: {roles.farmer ? 'Yes' : 'No'} |
-              Distributor: {roles.distributor ? 'Yes' : 'No'} |
-              Retailer: {roles.retailer ? 'Yes' : 'No'} |
-              Certifier: {roles.certifier ? 'Yes' : 'No'}
-            </p>
-          )}
-
-          {message && <p className="success-message">{message}</p>}
-          {error && <p className="error-message" role="alert">{error}</p>}
-        </section>
-
-        <section className="features">
-          <h2>Farmer Dashboard</h2>
-
-          {!contract && <p>Connect MetaMask first.</p>}
-
-          {contract && roles.farmer && (
-            <div className="form-card">
-              <h3>Register New Food Batch</h3>
-              <p>Next Batch ID: {nextBatchId}</p>
-
-              <form onSubmit={registerBatch}>
-                {registrationInputs.map((input, index) => {
-                  const isDate = /date/i.test(input.name)
-                  const isNumber =
-                    input.type.startsWith('uint') ||
-                    input.type.startsWith('int')
-
-                  return (
-                    <label key={index} className="field">
-                      <span>{makeLabel(input.name, index)}</span>
-                      <input
-                        type={isDate ? 'date' : isNumber ? 'number' : 'text'}
-                        value={values[index] || ''}
-                        onChange={event =>
-                          setValues(previous => ({
-                            ...previous,
-                            [index]: event.target.value
-                          }))
-                        }
-                        required
-                      />
-                    </label>
-                  )
-                })}
-
-                <button type="submit" disabled={loading}>
-                  {loading ? 'Processing...' : 'Register Batch'}
-                </button>
-              </form>
-            </div>
-          )}
-
-          {contract && !roles.farmer && (
-            <p>This wallet does not have the Farmer role.</p>
-          )}
-
-          {contract && roles.admin && (
-            <>
-              <h2 className="section-heading">Admin Dashboard</h2>
-
-              <div className="form-card">
-                <h3>Assign User Role</h3>
-
-                <form onSubmit={grantRole}>
-                  <label className="field">
-                    <span>Select Role</span>
-                    <select
-                      value={roleType}
-                      onChange={event => setRoleType(event.target.value)}
-                    >
-                      <option value="FARMER_ROLE">Farmer</option>
-                      <option value="DISTRIBUTOR_ROLE">Distributor</option>
-                      <option value="RETAILER_ROLE">Retailer</option>
-                      <option value="CERTIFIER_ROLE">Certifier</option>
-                    </select>
-                  </label>
-
-                  <label className="field">
-                    <span>Wallet Address</span>
-                    <input
-                      type="text"
-                      placeholder="0x..."
-                      value={roleAddress}
-                      onChange={event => setRoleAddress(event.target.value)}
-                      required
-                    />
-                  </label>
-
-                  <button type="submit" disabled={loading}>
-                    Grant Role
-                  </button>
-                </form>
-              </div>
-            </>
-          )}
-
-          {contract && (
-            <>
-              <h2 className="section-heading">Transfer Food Batch</h2>
-
-              <div className="form-card">
-                <h3>Transfer to the Next Holder</h3>
-
-                <p>
-                  Farmer → Distributor or Distributor → Retailer.
-                  The current holder must approve the transfer.
-                </p>
-
-                <form onSubmit={transferBatch}>
-                  <label className="field">
-                    <span>Batch ID</span>
-                    <input
-                      type="number"
-                      min="1"
-                      step="1"
-                      value={transferId}
-                      onChange={event => setTransferId(event.target.value)}
-                      required
-                    />
-                  </label>
-
-                  <label className="field">
-                    <span>Recipient Wallet Address</span>
-                    <input
-                      type="text"
-                      placeholder="0x..."
-                      value={recipientAddress}
-                      onChange={event =>
-                        setRecipientAddress(event.target.value)
-                      }
-                      required
-                    />
-                  </label>
-
-                  <button type="submit" disabled={loading}>
-                    {loading ? 'Processing...' : 'Transfer Batch'}
-                  </button>
-                </form>
-              </div>
-            </>
-          )}
-
-          <h2 className="section-heading">View Food Batch</h2>
-
-          <div className="form-card">
-            <h3>Search Blockchain Records</h3>
-
-            <form onSubmit={viewBatch}>
-              <label className="field">
-                <span>Batch ID</span>
-                <input
-                  type="number"
-                  min="1"
-                  step="1"
-                  value={searchId}
-                  onChange={event => setSearchId(event.target.value)}
-                  required
-                />
-              </label>
-
-              <button type="submit" disabled={loading || !contract}>
-                View Batch
-              </button>
-            </form>
-          </div>
-
-          {batch && (
-            <div className="form-card batch-details">
-              <h3>Batch #{batch.id}</h3>
-              <p><strong>Product:</strong> {batch.productName}</p>
-              <p><strong>Farm:</strong> {batch.farmName}</p>
-              <p><strong>Harvest Date:</strong> {batch.harvestDate}</p>
-              <p><strong>Farmer:</strong> {batch.farmer}</p>
-              <p><strong>Current Holder:</strong> {batch.currentHolder}</p>
-              <p><strong>Stage:</strong> {batch.stage}</p>
-            </div>
-          )}
-
-          <h2 className="section-heading">Certificate Dashboard</h2>
-
-          {contract && roles.certifier && (
-            <div className="form-card">
-              <h3>Register Organic Certificate</h3>
-
-              <p>
-                Select your PDF and click Upload PDF to IPFS.
-                The CID will be filled automatically.
-              </p>
-
-              <form onSubmit={registerCertificate}>
-                <label className="field">
-                  <span>Batch ID</span>
-                  <input
-                    type="number"
-                    min="1"
-                    step="1"
-                    value={certificateBatchId}
-                    onChange={event =>
-                      setCertificateBatchId(event.target.value)
-                    }
-                    required
-                  />
-                </label>
-
-                <label className="field">
-                  <span>Certificate Number</span>
-                  <input
-                    type="text"
-                    placeholder="CERT-001"
-                    value={certificateNumber}
-                    onChange={event =>
-                      setCertificateNumber(event.target.value)
-                    }
-                    required
-                  />
-                </label>
-
-                <label className="field">
-                  <span>Certificate PDF</span>
-                  <input
-                    type="file"
-                    accept=".pdf,application/pdf"
-                    onChange={handleCertificateFile}
-                    required
-                  />
-                </label>
-
-                {certificateHash && (
-                  <p className="hash-display">
-                    <strong>SHA-256:</strong> {certificateHash}
-                  </p>
-                )}
-
-                <button
-                  type="button"
-                  onClick={uploadCertificateToIpfs}
-                  disabled={loading || uploading || !certificateFile || !certificateHash}
-                >
-                  {uploading ? 'Uploading PDF...' : 'Upload PDF to IPFS'}
-                </button>
-
-                <label className="field">
-                  <span>IPFS CID (filled automatically)</span>
-                  <input
-                    type="text"
-                    placeholder="baf..."
-                    value={certificateCid}
-                    readOnly
-                    required
-                  />
-                </label>
-
-                <label className="field">
-                  <span>Issue Date</span>
-                  <input
-                    type="date"
-                    value={certificateIssueDate}
-                    onChange={event =>
-                      setCertificateIssueDate(event.target.value)
-                    }
-                    required
-                  />
-                </label>
-
-                <label className="field">
-                  <span>Expiry Date</span>
-                  <input
-                    type="date"
-                    value={certificateExpiryDate}
-                    onChange={event =>
-                      setCertificateExpiryDate(event.target.value)
-                    }
-                    required
-                  />
-                </label>
-
-                <button type="submit" disabled={loading || uploading || !certificateHash || !certificateCid || uploadedHash !== certificateHash}>
-                  {loading ? 'Processing...' : 'Register Certificate'}
-                </button>
-              </form>
-            </div>
-          )}
-
-          {contract && !roles.certifier && (
-            <p>
-              Only an authorised Certifier can register certificates.
-            </p>
-          )}
-
-          <div className="form-card">
-            <h3>View Certificate</h3>
-
-            <form onSubmit={viewCertificate}>
-              <label className="field">
-                <span>Batch ID</span>
-                <input
-                  type="number"
-                  min="1"
-                  step="1"
-                  value={certificateSearchId}
-                  onChange={event =>
-                    setCertificateSearchId(event.target.value)
-                  }
-                  required
-                />
-              </label>
-
-              <button type="submit" disabled={loading || !contract}>
-                View Certificate
-              </button>
-            </form>
-          </div>
-
-          {contract && (roles.certifier || roles.admin) && (
-            <div className="form-card">
-              <h3>Revoke Certificate</h3>
-              <p>
-                Cancel a certificate that should no longer be trusted.
-                Revocation cannot be undone. The PDF remains on IPFS.
-              </p>
-              <form onSubmit={revokeCertificate}>
-                <label className="field">
-                  <span>Batch ID to revoke</span>
-                  <input
-                    type="number"
-                    min="1"
-                    step="1"
-                    value={revokeBatchId}
-                    onChange={event => setRevokeBatchId(event.target.value)}
-                    required
-                  />
-                </label>
-                <button type="submit" disabled={loading}>
-                  {loading ? 'Processing...' : 'Revoke Certificate'}
-                </button>
-              </form>
-              <p>
-                Only the authorised Certifier or Administrator can submit
-                this blockchain transaction. MetaMask will ask you to confirm.
-              </p>
-            </div>
-          )}
-
-          {certificateDetails && (
-            <div className="form-card batch-details">
-              <h3>Certificate for Batch #{certificateDetails.batchId}</h3>
-
-              <p>
-                <strong>Certificate Number:</strong>{' '}
-                {certificateDetails.number}
-              </p>
-
-              <p><strong>IPFS CID:</strong> {certificateDetails.cid}</p>
-              <p><strong>SHA-256:</strong> {certificateDetails.hash}</p>
-
-              <p>
-                <strong>Issue Date:</strong>{' '}
-                {certificateDetails.issueDate}
-              </p>
-
-              <p>
-                <strong>Expiry Date:</strong>{' '}
-                {certificateDetails.expiryDate}
-              </p>
-
-              <p><strong>Certifier:</strong> {certificateDetails.issuer}</p>
-
-              <p>
-                <strong>Revoked:</strong>{' '}
-                {certificateDetails.revoked ? 'Yes' : 'No'}
-              </p>
-
-              <p>
-                <strong>Blockchain Certificate Status:</strong>{' '}
-                {certificateDetails.valid ? 'Valid' : 'Invalid'}
-              </p>
-
-              <p>
-                <a
-                  href={`https://teal-fantastic-fowl-808.mypinata.cloud/ipfs/${encodeURIComponent(certificateDetails.cid)}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  Open PDF from IPFS
-                </a>
-              </p>
-
+      <div className="workspace">
+        <aside className="sidebar" aria-label="Main navigation">
+          <div className="sidebar-label">WORKSPACE</div>
+          <nav className="nav-items">
+            {navigation.map(item => (
               <button
+                key={item.id}
                 type="button"
-                onClick={verifyPdfIntegrity}
-                disabled={verifying}
+                className={`nav-link ${activeView === item.id ? 'active' : ''}`}
+                onClick={() => setActiveView(item.id)}
+                aria-current={activeView === item.id ? 'page' : undefined}
               >
-                {verifying ? 'Verifying PDF...' : 'Verify PDF Integrity'}
+                <span className="nav-glyph" aria-hidden="true">{item.glyph}</span>
+                {item.title}
               </button>
+            ))}
+          </nav>
+          <div className="sidebar-bottom">
+            <span className="sidebar-help-icon" aria-hidden="true">ⓘ</span>
+            <div><strong>Local development</strong><small>Product records are on Sepolia. Participant display names come from MongoDB.</small></div>
+          </div>
+        </aside>
 
-              {verification && (
-                <div className="verification-result" role="status">
-                  {verification.status === 'match' && (
-                    <p className="success-message">
-                      PDF integrity verified! The downloaded PDF
-                      matches the SHA-256 hash stored on blockchain.
-                    </p>
+        <main className="main-content">
+          <div className="content-wrap">
+            <div className="page-heading">
+              <div>
+                <div className="eyebrow">ORGANIC FOOD / WORKSPACE</div>
+                <h1>{sectionTitles[activeView][0]}</h1>
+                <p>{sectionTitles[activeView][1]}</p>
+              </div>
+              <span className={`connection-pill ${activeView === 'consumer' || activeView === 'explorer' || contract ? 'online' : 'offline'}`}>
+                <span className="signal-dot" />{activeView === 'consumer' || activeView === 'explorer' ? 'Public · Read only' : contract ? 'Contract connected' : 'Not connected'}
+              </span>
+            </div>
+
+            {!contract && activeView !== 'overview' && activeView !== 'consumer' && activeView !== 'explorer' && (
+              <div className="notice neutral" role="status">
+                <span className="notice-symbol">ⓘ</span>
+                <div><strong>Connect your wallet to get started.</strong><p>Use the Connect MetaMask button above, then return to this section.</p></div>
+              </div>
+            )}
+
+            {activeView === 'overview' && (
+              <>
+                <section className="hero-panel">
+                  <div className="hero-copy">
+                    <div className="hero-kicker"><span className="signal-dot" /> TRACEABILITY MADE SIMPLE</div>
+                    <h2>From the farm to the final shelf.</h2>
+                    <p>Register organic products, record ownership transfers and verify certificates on the blockchain — all in one place.</p>
+                    <div className="hero-actions">
+                      <button type="button" onClick={() => setActiveView('batches')} className="button-light">Manage batches <span aria-hidden="true">→</span></button>
+                      <button type="button" onClick={() => setActiveView('certificates')} className="button-ghost-light">View certificates</button>
+                      <button type="button" onClick={() => setActiveView('consumer')} className="button-ghost-light">Public consumer verification</button>
+                      <button type="button" onClick={() => setActiveView('explorer')} className="button-ghost-light">Blockchain explorer</button>
+                    </div>
+                  </div>
+                  <div className="journey-card" aria-label="Product supply chain journey">
+                    <div className="journey-header"><span>SUPPLY CHAIN</span><span className="journey-live">● Blockchain</span></div>
+                    <div className="journey-step"><span className="journey-icon">◉</span><div><strong>Farm</strong><small>Product registered</small></div><span>01</span></div>
+                    <div className="journey-line" />
+                    <div className="journey-step"><span className="journey-icon">⇄</span><div><strong>Distributor</strong><small>Ownership transferred</small></div><span>02</span></div>
+                    <div className="journey-line" />
+                    <div className="journey-step"><span className="journey-icon">▣</span><div><strong>Retailer</strong><small>Ready for customers</small></div><span>03</span></div>
+                  </div>
+                </section>
+
+                <div className="overview-intro"><div><h2>Quick actions</h2><p>Choose what you want to do next.</p></div></div>
+                <div className="action-grid">
+                  <button type="button" className="action-tile" onClick={() => setActiveView('batches')}><span className="tile-icon">▤</span><strong>Food batches</strong><small>Register products and look up records</small><span className="tile-arrow">↗</span></button>
+                  <button type="button" className="action-tile" onClick={() => setActiveView('transfers')}><span className="tile-icon">⇄</span><strong>Transfer batches</strong><small>Move products to the next holder</small><span className="tile-arrow">↗</span></button>
+                  <button type="button" className="action-tile" onClick={() => setActiveView('certificates')}><span className="tile-icon">◇</span><strong>Certificates</strong><small>Upload, verify and revoke documents</small><span className="tile-arrow">↗</span></button>
+                  <button type="button" className="action-tile" onClick={() => setActiveView('admin')}><span className="tile-icon">⚙</span><strong>Permissions</strong><small>Assign roles to supply chain wallets</small><span className="tile-arrow">↗</span></button>
+                  <button type="button" className="action-tile" onClick={() => setActiveView('consumer')}><span className="tile-icon">▦</span><strong>Consumer verification</strong><small>Scan a QR code or check a batch without MetaMask</small><span className="tile-arrow">↗</span></button>
+                  <button type="button" className="action-tile" onClick={() => setActiveView('explorer')}><span className="tile-icon">▣</span><strong>Blockchain explorer</strong><small>Inspect blocks, transactions and gas usage</small><span className="tile-arrow">↗</span></button>
+                </div>
+
+                <section className="overview-lower">
+                  <div className="overview-intro"><div><h2>Wallet access</h2><p>Permissions for the currently connected wallet.</p></div></div>
+                  <div className="role-grid">
+                    {[
+                      ['Administrator', roles.admin],
+                      ['Farmer', roles.farmer],
+                      ['Distributor', roles.distributor],
+                      ['Retailer', roles.retailer],
+                      ['Certifier', roles.certifier]
+                    ].map(([name, granted]) => (
+                      <div className="role-card" key={name}>
+                        <span className={`role-indicator ${granted ? 'granted' : ''}`}>{granted ? '✓' : '—'}</span>
+                        <div><strong>{name}</strong><small>{contract ? (granted ? 'Access granted' : 'Not assigned') : 'Connect wallet to check'}</small></div>
+                      </div>
+                    ))}
+                  </div>
+                  {!contract && <div className="notice neutral"><span className="notice-symbol">ⓘ</span><div><strong>Not connected yet</strong><p>Use Connect MetaMask in the header to check your roles and work with the smart contract.</p></div></div>}
+                </section>
+              </>
+            )}
+
+            {activeView === 'processing' && <ProcessingStage />}
+
+            {activeView === 'batches' && (
+              <div className="feature-layout">
+                <div className="feature-column">
+                  {contract && roles.farmer ? (
+                    <section className="form-card">
+                      <div className="card-topline"><span className="step-tag">01 · REGISTER</span><span className="mini-tag">Farmer</span></div>
+                      <h2>Register a food batch</h2>
+                      
+                      <div className="metric-strip"><span>Next available batch ID</span><strong>#{nextBatchId}</strong></div>
+                      <form onSubmit={registerBatch}>
+                        {registrationInputs.map((input, index) => {
+                          const isDate = /date/i.test(input.name)
+                          const isNumber = input.type.startsWith('uint') || input.type.startsWith('int')
+                          return (
+                            <label key={index} className="field">
+                              <span>{makeLabel(input.name, index)}</span>
+                              <input type={isDate ? 'date' : isNumber ? 'number' : 'text'}
+                                value={values[index] || ''}
+                                onChange={event => setValues(previous => ({ ...previous, [index]: event.target.value }))}
+                                required />
+                            </label>
+                          )
+                        })}
+                        <label className="field"><span>Batch quantity (kg)</span><input type="number" min="0.001" step="any" max="1000000000000" required value={newBatchQuantityKg} onChange={e => setNewBatchQuantityKg(e.target.value)} placeholder="e.g. 1000" /><small>Recorded once for this batch; shipment records reuse this quantity.</small></label>
+                        <label className="field"><span>Farm location</span><input maxLength={200} required value={newFarmLocation} onChange={e => setNewFarmLocation(e.target.value)} placeholder="e.g. Fayoum, Egypt" /></label>
+                        <label className="field"><span>Farm description (optional)</span><textarea maxLength={500} value={newFarmDescription} onChange={e => setNewFarmDescription(e.target.value)} placeholder="Farm and growing methods" /></label>
+                        <label className="field"><span>Product image (optional)</span><input type="file" accept="image/jpeg,image/png,image/webp" onChange={e => setNewFarmImage(e.target.files?.[0] || null)} /></label>
+                        <label className="field"><span>Organic certificate PDF (optional)</span><input type="file" accept=".pdf,application/pdf" onChange={e => setNewCertificatePdf(e.target.files?.[0] || null)} /><small>The Farmer submits the document; the Certifier reviews and assigns certification details.</small></label>
+                        <button className="button-primary" type="submit" disabled={loading}>{loading ? 'Processing...' : 'Register batch'} <span aria-hidden="true">→</span></button>
+                      </form>
+                    </section>
+                  ) : (
+                    <div className="notice neutral"><span className="notice-symbol">ⓘ</span><div><strong>Farmer access required</strong><p>{!contract ? 'Connect MetaMask to register a batch.' : 'The connected wallet does not have the Farmer role.'}</p></div></div>
                   )}
+                  {contract && roles.farmer && farmRetryBatchId && <BatchMetadataEditor key={`farm-retry-${farmRetryBatchId}`} account={account} initialBatchId={farmRetryBatchId} mode="farm" />}
+                  {contract && roles.farmer && certificateRetryBatchId && <CertificateUploadRetry batchId={certificateRetryBatchId} onSuccess={() => { setCertificateRetryBatchId(''); setMessage(`Certificate for Batch #${certificateRetryBatchId} submitted for review.`) }} />}
+                  {batch && <BatchQRCode batchId={batch.id} />}
+                </div>
+                <div className="feature-column">
+                  <section className="form-card">
+                    <div className="card-topline"><span className="step-tag">02 · LOOK UP</span><span className="mini-tag">Blockchain</span></div>
+                    <h2>Find a food batch</h2>
+                    <p className="card-description">Enter an existing batch ID to see its recorded details.</p>
+                    <form onSubmit={viewBatch}>
+                      <label className="field"><span>Batch ID</span><input type="number" min="1" step="1" placeholder="e.g. 1" value={searchId} onChange={event => setSearchId(event.target.value)} required /></label>
+                      <button className="button-primary" type="submit" disabled={loading || !contract}>View batch <span aria-hidden="true">→</span></button>
+                    </form>
+                  </section>
+                  {batch && <section className="result-card compact-batch-result">
+                    <div className="result-head"><div><span className="step-tag">BATCH SUMMARY</span><h2>{batch.productName}</h2></div><span className="status-chip">#{batch.id}</span></div>
+                    <div className="detail-list"><div><span>Farm</span><strong>{batch.farmName}</strong></div><div><span>Harvested</span><strong>{batch.harvestDate}</strong></div><div><span>Current stage</span><strong>{batch.stage}</strong></div><div><span>Current holder</span><strong>{batch.currentHolder ? walletDisplay(batch.currentHolder) : 'Unavailable'}</strong></div></div>
+                    <BatchMetadataSummary key={`batch-summary-${batch.id}`} batchId={batch.id} allowQuantityBackfill={!!account && account.toLowerCase() === batch.farmer.toLowerCase()} />
+                  </section>}
+                </div>
+              </div>
+            )}
 
-                  {verification.status === 'mismatch' && (
-                    <p className="error-message">
-                      PDF integrity FAILED! The downloaded file
-                      does not match the blockchain hash.
-                    </p>
-                  )}
 
-                  {verification.status === 'error' && (
-                    <p className="error-message">
-                      {verification.message}
-                    </p>
-                  )}
+            {activeView === 'transfers' && (
+              <div className="feature-layout">
+                <section className="form-card">
+                  <div className="card-topline"><span className="step-tag">SHIPMENT + TRANSFER</span><span className="mini-tag">One combined form</span></div>
+                  <h2>Record transportation & transfer batch</h2>
+                  <div className="transfer-path"><span>Farmer</span><b>→</b><span>Distributor</span><b>→</b><span>Retailer</span></div>
+                  <p className="card-description">The current holder records the shipment and transfers custody to the next authorised wallet. Batch quantity is taken automatically from its original registration.</p>
+                  <form onSubmit={transferBatch}>
+                    <label className="field"><span>Batch ID</span><input type="number" min="1" step="1" placeholder="e.g. 7" value={transferId} onChange={event => { setTransferId(event.target.value); setShipmentTransferStatus('') }} required /></label>
+                    <label className="field"><span>Shipment ID</span><input type="text" maxLength="80" placeholder="e.g. SHIP-007-A" value={transferShipment.shipmentId} onChange={event => setTransferShipment(old => ({ ...old, shipmentId: event.target.value }))} required /></label>
+                    <label className="field"><span>Source</span><input type="text" maxLength="200" placeholder="e.g. Cairo" value={transferShipment.source} onChange={event => setTransferShipment(old => ({ ...old, source: event.target.value }))} required /></label>
+                    <label className="field"><span>Destination</span><input type="text" maxLength="200" placeholder="e.g. Fayoum" value={transferShipment.destination} onChange={event => setTransferShipment(old => ({ ...old, destination: event.target.value }))} required /></label>
+                    <label className="field"><span>Transporter</span><input type="text" maxLength="150" placeholder="Name of transporter" value={transferShipment.transporter} onChange={event => setTransferShipment(old => ({ ...old, transporter: event.target.value }))} required /></label>
+                    <label className="field"><span>Dispatch (UTC)</span><input type="datetime-local" value={transferShipment.dispatchTime} onChange={event => setTransferShipment(old => ({ ...old, dispatchTime: event.target.value }))} required /></label>
+                    <label className="field"><span>Arrival (UTC, optional)</span><input type="datetime-local" value={transferShipment.arrivalTime} min={transferShipment.dispatchTime || undefined} onChange={event => setTransferShipment(old => ({ ...old, arrivalTime: event.target.value }))} /></label>
+                    <label className="field"><span>Recipient wallet address</span><input type="text" placeholder="0x..." value={recipientAddress} onChange={event => setRecipientAddress(event.target.value)} required /><small>Distributor wallet after Farmer, or Retailer wallet after Distributor.</small></label>
+                    {shipmentTransferStatus && <p className="success-message" role="status">{shipmentTransferStatus}</p>}
+                    <button className="button-primary" type="submit" disabled={loading || !contract}>{loading ? 'Processing…' : 'Submit & transfer'} <span aria-hidden="true">→</span></button>
+                    <p className="card-description">Sign the shipment, {shipmentIntegrityConfigured ? 'confirm its integrity transaction, then ' : ''}approve the ownership transfer. If a step fails, retry with the same Shipment ID.{!shipmentIntegrityConfigured ? ' Shipment integrity anchoring is not configured yet.' : ''}</p>
+                  </form>
+                </section>
+                <section className="info-panel">
+                  <span className="tile-icon">⇄</span>
+                  <h2>How shipment & transfer work</h2>
+                  <div className="how-step"><span>1</span><p>Current holder fills in shipment, batch ID and next recipient in this one form.</p></div>
+                  <div className="how-step"><span>2</span><p>MetaMask signs the shipment; MongoDB saves its off-chain details.</p></div>
+                  <div className="how-step"><span>3</span><p>MetaMask confirms the transfer; Sepolia records the new holder and stage.</p></div>
+                  <button className="button-outline" type="button" onClick={() => setActiveView('batches')}>Look up a batch <span aria-hidden="true">→</span></button>
+                </section>
+              </div>
+            )}
 
-                  {verification.expectedHash && (
-                    <p>
-                      <strong>Blockchain hash:</strong>{' '}
-                      {verification.expectedHash}
-                    </p>
-                  )}
-
-                  {verification.actualHash && (
-                    <p>
-                      <strong>Downloaded PDF hash:</strong>{' '}
-                      {verification.actualHash}
-                    </p>
+            {activeView === 'certificates' && (
+              <div className={`feature-layout certificate-workspace ${!roles.certifier ? 'certificate-workspace-public' : ''}`}>
+                <div className="feature-column">
+                  {contract && roles.certifier && <CertifierReview key={account} contract={contract} enabled />}
+                  {contract && (roles.certifier || roles.admin) && (
+                    <section className="form-card danger-card">
+                      <span className="step-tag">CERTIFICATE MANAGEMENT</span><h2>Revoke a certificate</h2>
+                      <form onSubmit={revokeCertificate}><label className="field"><span>Batch ID</span><input type="number" min="1" step="1" value={revokeBatchId} onChange={event => setRevokeBatchId(event.target.value)} required /></label>
+                        <button type="submit" className="button-danger" disabled={loading}>{loading ? 'Processing...' : 'Revoke certificate'}</button></form>
+                    </section>
                   )}
                 </div>
-              )}
-            </div>
-          )}
+                <div className="feature-column">
+                  <section className="form-card">
+                    <span className="step-tag">CERTIFICATE LOOKUP</span><h2>View certificate status</h2>
+                    <form onSubmit={viewCertificate}><label className="field"><span>Batch ID</span><input type="number" min="1" step="1" value={certificateSearchId} onChange={event => setCertificateSearchId(event.target.value)} required /></label>
+                      <button className="button-primary" type="submit" disabled={loading || !contract}>View certificate</button></form>
+                  </section>
+                  {certificateDetails && <section className="result-card">
+                    <div className="result-head"><h2>Batch #{certificateDetails.batchId}</h2><span className={`status-chip ${certificateDetails.valid ? '' : 'invalid'}`}>{certificateDetails.valid ? 'Valid' : 'Invalid'}</span></div>
+                    <div className="detail-list"><div><span>Certificate number</span><strong>{certificateDetails.number}</strong></div><div><span>Issue date</span><strong>{certificateDetails.issueDate}</strong></div><div><span>Expiry date</span><strong>{certificateDetails.expiryDate}</strong></div></div>
+                    <a className="external-link" href={`https://teal-fantastic-fowl-808.mypinata.cloud/ipfs/${encodeURIComponent(certificateDetails.cid)}`} target="_blank" rel="noopener noreferrer">View PDF</a>
+                    <button type="button" className="button-outline" onClick={verifyPdfIntegrity} disabled={verifying}>{verifying ? 'Verifying…' : 'Verify PDF integrity'}</button>
+                    {verification && <p role="status" className={verification.status === 'match' ? 'success-message' : 'error-message'}>{verification.status === 'match' ? 'Document matches its blockchain hash.' : verification.status === 'mismatch' ? 'Document does not match its blockchain hash.' : verification.message}</p>}
+                  </section>}
+                </div>
+              </div>
+            )}
 
-          <h2 className="section-heading">Our System</h2>
+            {activeView === 'consumer' && (
+              <PublicConsumer initialBatchId={initialConsumerId} abi={abi} contractAddress={CONTRACT_ADDRESS} />
+            )}
 
-          <div className="cards">
-            <div className="card">
-              <h3>Farmer</h3>
-              <p>Register new organic food batches.</p>
-            </div>
-            <div className="card">
-              <h3>Distributor</h3>
-              <p>Receive and transfer food batches.</p>
-            </div>
-            <div className="card">
-              <h3>Retailer</h3>
-              <p>View received food batches.</p>
-            </div>
-            <div className="card">
-              <h3>Certifier</h3>
-              <p>Register and verify organic certificates.</p>
-            </div>
-            <div className="card">
-              <h3>Consumer</h3>
-              <p>View product history using a batch ID.</p>
-            </div>
+            {activeView === 'explorer' && (
+              <BlockchainExplorer abi={abi} contractAddress={CONTRACT_ADDRESS} initialBatchId={explorerBatchId} />
+            )}
+
+            {activeView === 'admin' && (
+              <div className="feature-layout">
+                {contract && (roles.admin || processingAdmin) ? (
+                  <section className="form-card">
+                    <div className="card-topline"><span className="step-tag">ADMIN · PERMISSIONS</span><span className="mini-tag">Restricted</span></div>
+                    <h2>Assign a participant role</h2>
+                    <p className="card-description">Assign roles using the appropriate contract. Processor uses the Processing contract; the other roles use OrganicTrace.</p>
+                    <form onSubmit={grantRole}>
+                      <label className="field"><span>Select role</span><select value={roleType} onChange={event => setRoleType(event.target.value)}><option value="FARMER_ROLE">Farmer</option><option value="DISTRIBUTOR_ROLE">Distributor</option><option value="RETAILER_ROLE">Retailer</option><option value="CERTIFIER_ROLE">Certifier</option><option value="PROCESSOR_ROLE">Processor</option></select></label>
+                      <label className="field"><span>Wallet address</span><input type="text" placeholder="0x..." value={roleAddress} onChange={event => { setRoleAddress(event.target.value); setRoleDisplayName(participantName(event.target.value)) }} required /><small>Paste the participant's Ethereum wallet address.</small></label>
+                      <label className="field"><span>Participant name (required)</span><input type="text" required maxLength={100} placeholder="e.g. Green Valley Distributor" value={roleDisplayName} onChange={event => setRoleDisplayName(event.target.value)}/><small>Required for this form. Saved to MongoDB after an Admin signature; the blockchain still stores the wallet address.</small></label>
+                      <button className="button-primary" type="submit" disabled={loading || (roleType === 'PROCESSOR_ROLE' ? !processingAdmin : !roles.admin)}>{loading ? 'Processing...' : 'Grant role'} <span aria-hidden="true">→</span></button>
+                    </form>
+                  </section>
+                ) : (
+                  <div className="notice neutral"><span className="notice-symbol">ⓘ</span><div><strong>Administrator access required</strong><p>{contract ? 'The connected wallet is not an administrator of either contract.' : 'Connect MetaMask with an administrator account.'}</p></div></div>
+                )}
+                {contract && roles.admin && <section className="form-card">
+                  <span className="step-tag">OPTIONAL DISPLAY LABELS</span>
+                  <h2>Name an existing participant</h2>
+                  <p className="card-description">Set or update Farmer, Distributor, Retailer, Certifier or Admin names using an Admin wallet signature, without sending a blockchain transaction. Names are stored in MongoDB and shared by devices that can reach this backend.</p>
+                  <form onSubmit={saveNameLabel}>
+                    <label className="field"><span>Wallet address</span><input type="text" placeholder="0x..." value={nameAddress} onChange={event => { setNameAddress(event.target.value); setNameValue(participantName(event.target.value)) }} required /></label>
+                    <label className="field"><span>Display name (required)</span><input type="text" maxLength={100} value={nameValue} onChange={event => setNameValue(event.target.value)} placeholder="Participant name" /></label>
+                    <button type="submit" className="button-outline" disabled={loading}>Save participant name to MongoDB</button>
+                  </form>
+                </section>}
+                <section className="info-panel"><span className="tile-icon">⚙</span><h2>Who does what?</h2><div className="roles-explainer"><p><strong>Farmer</strong><span>Registers new food batches.</span></p><p><strong>Distributor</strong><span>Receives and transfers batches.</span></p><p><strong>Retailer</strong><span>Receives the final shipment.</span></p><p><strong>Certifier</strong><span>Registers and revokes certificates.</span></p><p><strong>Processor</strong><span>Records processing for assigned batches.</span></p></div></section>
+              </div>
+            )}
           </div>
-        </section>
-      </main>
+          <footer>OrganicTrace · Organic Food Traceability System · Bachelor Project</footer>
+        </main>
+      </div>
 
-      <footer>
-        Organic Food Traceability System — Bachelor Project
-      </footer>
+      {(message || error) && (
+        <div className={`toast ${error ? 'toast-error' : 'toast-success'}`} role={error ? 'alert' : 'status'} aria-live={error ? 'assertive' : 'polite'}>
+          <span className="toast-icon" aria-hidden="true">{error ? '!' : loading ? '…' : '✓'}</span>
+          <div className="toast-copy"><strong>{error ? 'Something went wrong' : loading ? 'Processing request' : 'Update'}</strong><p>{error || message}</p></div>
+          <button type="button" className="toast-close" aria-label="Dismiss notification" onClick={() => {setMessage(''); setError('')}}>×</button>
+        </div>
+      )}
     </div>
   )
 }

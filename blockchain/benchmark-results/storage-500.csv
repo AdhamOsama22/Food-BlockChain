@@ -1,0 +1,3 @@
+"registeredBatches","distinctWrittenStorageSlots","writtenSlotCapacityBytes","sstoreExecutions","cumulativeRegistrationGas"
+"100","501","16032","800","14783208"
+"500","2501","80032","4000","73926408"
