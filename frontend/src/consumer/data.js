@@ -1,18 +1,12 @@
-import { Contract, JsonRpcProvider, sha256, toUtf8Bytes } from 'ethers'
+import { Contract, JsonRpcProvider } from 'ethers'
 import artifact from '../contract/OrganicFoodTraceability.json'
-import { API_BASE_URL, CHAIN_ID, CONTRACT_ADDRESS, PROCESSING_ADDRESS, PUBLIC_RPC_URL, SHIPMENT_INTEGRITY_ADDRESS } from './sepoliaConfig.js'
-import { canonicalShipment } from '../shipmentCanonical.mjs'
+import { CHAIN_ID, CONTRACT_ADDRESS, PUBLIC_RPC_URL } from './sepoliaConfig.js'
+import { fetchBatchMetadata } from '../BatchMetadata.jsx'
+import { loadProcessing, processingConfigured } from '../processingConfig.js'
+import { verifyShipmentIntegrity } from '../shipmentIntegrity.js'
 import { getBatchEvents } from '../verifiedBatchEvents.js'
 
 const STAGES = ['Farmer', 'Distributor', 'Retailer']
-const processingAbi = [
-  'function foodTraceability() view returns (address)',
-  'function getProcessing(uint256) view returns (tuple(address processor,uint256 receivedQuantityKg,uint256 processingDate,string processingMethod,uint256 recordedAt,uint256 recordedBlock,bool exists))'
-]
-const integrityAbi = [
-  'function foodTraceability() view returns (address)',
-  'function getAnchor(uint256,string) view returns (bytes32 digest,address recordedBy,uint64 recordedAt,bool exists)'
-]
 
 export function formatDate(seconds) {
   const value = Number(seconds)
@@ -20,48 +14,44 @@ export function formatDate(seconds) {
 }
 
 async function getJson(path) {
-  const response = await fetch(`${API_BASE_URL}/api${path}`, { cache: 'no-store' })
+  const base = (import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '' : 'http://127.0.0.1:3001')).replace(/\/$/, '')
+  const response = await fetch(`${base}/api${path}`, { cache: 'no-store' })
   if (!response.ok) throw new Error(`Details unavailable (HTTP ${response.status})`)
   return response.json()
 }
 
-async function getExtra(batchId, provider) {
+async function getExtra(batchId) {
   const tasks = await Promise.allSettled([
-    getJson(`/batches/${encodeURIComponent(batchId)}/details`),
+    fetchBatchMetadata(batchId),
     getJson('/participants'),
-    (async () => {
-      const contract = new Contract(PROCESSING_ADDRESS, processingAbi, provider)
-      if ((await contract.foodTraceability()).toLowerCase() !== CONTRACT_ADDRESS.toLowerCase()) throw new Error('Processing contract mismatch')
-      const result = await contract.getProcessing(BigInt(batchId))
-      return result.exists ? { exists: true, method: result.processingMethod, quantity: result.receivedQuantityKg.toString(), date: formatDate(result.processingDate) } : { exists: false }
-    })()
+    processingConfigured ? loadProcessing(batchId) : Promise.resolve({ configured: false, exists: false })
   ])
+  const rawProcessing = tasks[2].status === 'fulfilled' ? tasks[2].value : null
   return {
     meta: tasks[0].status === 'fulfilled' ? tasks[0].value.details || {} : null,
     names: tasks[1].status === 'fulfilled'
       ? Object.fromEntries((tasks[1].value.participants || []).map(row => [row.walletAddress?.toLowerCase(), row.name]))
       : {},
-    processing: tasks[2].status === 'fulfilled' ? tasks[2].value : null,
+    processing: rawProcessing?.exists ? {
+      ...rawProcessing,
+      quantity: rawProcessing.quantityKg,
+      date: formatDate(rawProcessing.date)
+    } : rawProcessing,
     metaUnavailable: tasks[0].status === 'rejected',
-    processingUnavailable: tasks[2].status === 'rejected'
+    processingUnavailable: tasks[2].status === 'rejected' || !processingConfigured
   }
 }
 
-async function checkShipments(batchId, shipments, provider) {
-  if (!shipments.length) return []
-  try {
-    const contract = new Contract(SHIPMENT_INTEGRITY_ADDRESS, integrityAbi, provider)
-    if ((await contract.foodTraceability()).toLowerCase() !== CONTRACT_ADDRESS.toLowerCase()) throw new Error('Wrong contract')
-    return await Promise.all(shipments.map(async shipment => {
-      if (!shipment.shipmentId) return 'not-anchored'
-      try {
-        const anchor = await contract.getAnchor(BigInt(batchId), shipment.shipmentId)
-        if (!anchor.exists) return 'not-anchored'
-        const digest = sha256(toUtf8Bytes(canonicalShipment(shipment, batchId)))
-        return digest.toLowerCase() === anchor.digest.toLowerCase() ? 'verified' : 'modified'
-      } catch { return 'unavailable' }
-    }))
-  } catch { return shipments.map(() => 'unavailable') }
+async function checkShipments(batchId, shipments) {
+  return Promise.all(shipments.map(async shipment => {
+    if (!shipment?.shipmentId) return 'not-anchored'
+    try {
+      const result = await verifyShipmentIntegrity(batchId, shipment)
+      return result.status
+    } catch {
+      return 'unavailable'
+    }
+  }))
 }
 
 export async function loadBatch(batchId) {
@@ -102,14 +92,28 @@ export async function loadBatch(batchId) {
   try { events = await getBatchEvents(contract.interface, batchId, CONTRACT_ADDRESS) }
   catch { historyUnavailable = true }
 
-  const extra = await getExtra(batchId, provider)
+  const extra = await getExtra(batchId)
   const shipments = Array.isArray(extra.meta?.shipments) ? extra.meta.shipments : []
-  const checks = await checkShipments(batchId, shipments, provider)
+  const checks = await checkShipments(batchId, shipments)
   const eventNames = events?.map(event => event.name) || []
+  const mismatch = checks.includes('modified')
+  const verificationUnavailable = checks.some(status => status === 'unavailable' || status === 'unconfigured')
+  const allVerified = shipments.length > 0 && checks.length === shipments.length && checks.every(status => status === 'verified')
+  const transportationDetail = extra.metaUnavailable
+    ? 'Records unavailable'
+    : shipments.length === 0
+      ? 'Not recorded'
+      : mismatch
+        ? 'Integrity mismatch'
+        : allVerified
+          ? 'Integrity verified'
+          : verificationUnavailable
+            ? 'Recorded · verification unavailable'
+            : 'Recorded · not fully verified'
   const stages = [
     { label: 'Farm', ok: eventNames.includes('BatchRegistered'), available: !historyUnavailable },
-    { label: 'Processing', ok: extra.processing?.exists || false, available: !extra.processingUnavailable },
-    { label: 'Transportation', ok: shipments.length > 0 && checks.every(status => status === 'verified'), available: !extra.metaUnavailable, detail: checks.some(status => status === 'modified') ? 'Mismatch' : shipments.length === 0 ? 'Not recorded' : checks.some(status => status === 'unavailable') ? 'Unavailable' : checks.every(status => status === 'verified') ? 'Verified' : 'Recorded' },
+    { label: 'Processing', ok: Boolean(extra.processing?.exists), available: !extra.processingUnavailable },
+    { label: 'Transportation', ok: allVerified, recorded: shipments.length > 0, available: !extra.metaUnavailable, detail: transportationDetail },
     { label: 'Distribution', ok: eventNames.filter(name => name === 'BatchTransferred').length >= 1, available: !historyUnavailable },
     { label: 'Retail', ok: eventNames.filter(name => name === 'BatchTransferred').length >= 2, available: !historyUnavailable }
   ]
