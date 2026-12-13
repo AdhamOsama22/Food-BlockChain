@@ -32,3 +32,14 @@ benchmark-backup/
 # Operating system
 .DS_Store
 Thumbs.db
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Private keys and credentials
+*.pem
+*.key
+
+# Local test outputs
+lint-errors.txt
