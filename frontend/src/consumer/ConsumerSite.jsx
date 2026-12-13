@@ -167,8 +167,12 @@ export default function App() {
   const transfers = result?.events?.filter(event => event.name === 'BatchTransferred') || []
   const timeline = []
   if (batch) {
-    for (const event of registration) {
-      timeline.push({ id: `register-${event.transactionHash}`, title: 'Registered at farm' })
+    if (registration.length) {
+      for (const event of registration) {
+        timeline.push({ id: `register-${event.transactionHash}`, title: 'Registered at farm' })
+      }
+    } else {
+      timeline.push({ id: `register-state-${batch.id}`, title: 'Registered at farm' })
     }
     if (result.processing?.exists) {
       timeline.push({ id: 'processing', title: 'Processing completed' })
@@ -182,14 +186,17 @@ export default function App() {
       })
     }
     addShipment(result.shipments[0], 0)
-    transfers.forEach((event, index) => {
+    const knownTransferStages = batch.stage === 'Retailer' ? 2 : batch.stage === 'Distributor' ? 1 : 0
+    const visibleTransfers = Math.max(transfers.length, knownTransferStages)
+    for (let index = 0; index < visibleTransfers; index++) {
+      const event = transfers[index]
       timeline.push({
-        id: `transfer-${event.transactionHash}-${index}`,
+        id: `transfer-${event?.transactionHash || `stage-${batch.id}`}-${index}`,
         title: index === 0 ? 'Transferred to Distributor' : index === 1 ? 'Transferred to Retailer' : 'Ownership transferred'
       })
       addShipment(result.shipments[index + 1], index + 1)
-    })
-    for (let i = transfers.length + 1; i < result.shipments.length; i++) {
+    }
+    for (let i = visibleTransfers + 1; i < result.shipments.length; i++) {
       addShipment(result.shipments[i], i)
     }
   }
@@ -291,7 +298,6 @@ export default function App() {
           <section className="info-card consumer-journey-simple">
             <span className="eyebrow">PRODUCT HISTORY</span>
             <h3>Product journey</h3>
-            {result.historyUnavailable && <p className="consumer-warning-inline">Some journey events are temporarily unavailable.</p>}
             {timeline.length ? <div className="journey">
               {timeline.map(item => <div className="journey-row" key={item.id}>
                 <span className="journey-line-icon">✓</span>

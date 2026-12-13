@@ -3,7 +3,7 @@ import { BrowserProvider, Contract, JsonRpcProvider, sha256, toUtf8Bytes, isAddr
 import { PUBLIC_RPC_URL, CHAIN_ID, CONTRACT_ADDRESS } from './sepoliaConfig.js'
 import { canonicalShipment } from './shipmentCanonical.mjs'
 
-export const SHIPMENT_INTEGRITY_ADDRESS = (import.meta.env.VITE_SHIPMENT_INTEGRITY_ADDRESS || '').trim()
+export const SHIPMENT_INTEGRITY_ADDRESS = (import.meta.env.VITE_SHIPMENT_INTEGRITY_ADDRESS || '0x539f0b823d7a4436cf32a7978fe37c105b0561ad').trim()
 export const shipmentIntegrityConfigured = isAddress(SHIPMENT_INTEGRITY_ADDRESS)
 const ABI = [
   'function foodTraceability() view returns (address)',
@@ -28,23 +28,36 @@ async function checkedContract(runner) {
 
 export async function verifyShipmentIntegrity(batchId, shipment) {
   if (!shipmentIntegrityConfigured) return { status: 'unconfigured' }
-  try {
-    const provider = new JsonRpcProvider(PUBLIC_RPC_URL, Number(CHAIN_ID), { staticNetwork: true })
-    if (await provider.getCode(SHIPMENT_INTEGRITY_ADDRESS) === '0x') return { status: 'unavailable' }
-    const contract = await checkedContract(provider)
-    const anchor = await contract.getAnchor(BigInt(batchId), shipment.shipmentId)
-    if (!anchor.exists) return { status: 'not-anchored' }
-    const calculated = hashShipment(shipment, batchId)
-    return {
-      status: calculated.toLowerCase() === anchor.digest.toLowerCase() ? 'verified' : 'modified',
-      hash: calculated,
-      recordedHash: anchor.digest,
-      recordedBy: anchor.recordedBy,
-      recordedAt: Number(anchor.recordedAt)
+
+  const urls = [
+    PUBLIC_RPC_URL,
+    'https://ethereum-sepolia-rpc.publicnode.com',
+    'https://ethereum-sepolia.blockpi.network/v1/rpc/public'
+  ].filter((url, index, all) => all.indexOf(url) === index)
+
+  let lastError = null
+  for (const url of urls) {
+    try {
+      const provider = new JsonRpcProvider(url, Number(CHAIN_ID), { staticNetwork: true })
+      const code = await provider.getCode(SHIPMENT_INTEGRITY_ADDRESS)
+      if (code === '0x') throw new Error('Shipment contract is unavailable at this RPC endpoint')
+      const contract = await checkedContract(provider)
+      const anchor = await contract.getAnchor(BigInt(batchId), shipment.shipmentId)
+      if (!anchor.exists) return { status: 'not-anchored' }
+      const calculated = hashShipment(shipment, batchId)
+      return {
+        status: calculated.toLowerCase() === anchor.digest.toLowerCase() ? 'verified' : 'modified',
+        hash: calculated,
+        recordedHash: anchor.digest,
+        recordedBy: anchor.recordedBy,
+        recordedAt: Number(anchor.recordedAt)
+      }
+    } catch (error) {
+      lastError = error
     }
-  } catch (error) {
-    return { status: 'unavailable', error: error.shortMessage || error.message }
   }
+
+  return { status: 'unavailable', error: lastError?.shortMessage || lastError?.message || 'RPC unavailable' }
 }
 
 /**

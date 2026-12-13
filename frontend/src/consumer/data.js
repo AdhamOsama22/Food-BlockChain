@@ -95,7 +95,6 @@ export async function loadBatch(batchId) {
   const extra = await getExtra(batchId)
   const shipments = Array.isArray(extra.meta?.shipments) ? extra.meta.shipments : []
   const checks = await checkShipments(batchId, shipments)
-  const eventNames = events?.map(event => event.name) || []
   const mismatch = checks.includes('modified')
   const verificationUnavailable = checks.some(status => status === 'unavailable' || status === 'unconfigured')
   const allVerified = shipments.length > 0 && checks.length === shipments.length && checks.every(status => status === 'verified')
@@ -110,12 +109,13 @@ export async function loadBatch(batchId) {
           : verificationUnavailable
             ? 'Recorded · verification unavailable'
             : 'Recorded · not fully verified'
+  const stageNumber = Number(raw.stage)
   const stages = [
-    { label: 'Farm', ok: eventNames.includes('BatchRegistered'), available: !historyUnavailable },
+    { label: 'Farm', ok: Boolean(raw.exists), available: true },
     { label: 'Processing', ok: Boolean(extra.processing?.exists), available: !extra.processingUnavailable },
     { label: 'Transportation', ok: allVerified, recorded: shipments.length > 0, available: !extra.metaUnavailable, detail: transportationDetail },
-    { label: 'Distribution', ok: eventNames.filter(name => name === 'BatchTransferred').length >= 1, available: !historyUnavailable },
-    { label: 'Retail', ok: eventNames.filter(name => name === 'BatchTransferred').length >= 2, available: !historyUnavailable }
+    { label: 'Distribution', ok: stageNumber >= 1, available: true },
+    { label: 'Retail', ok: stageNumber >= 2, available: true }
   ]
 
   return { batch, certificate, events, stages, ...extra, checks, shipments, historyUnavailable }
