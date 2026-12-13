@@ -1,12 +1,11 @@
 import { QRCodeCanvas } from 'qrcode.react'
 import { CHAIN_ID, CONTRACT_ADDRESS } from './sepoliaConfig.js'
 
-/** A public link is encoded in the QR; no wallet key or certificate file is embedded. */
 export default function BatchQRCode({ batchId }) {
   if (!batchId) return null
 
   const publicOrigin = (import.meta.env.VITE_PUBLIC_APP_URL || window.location.origin).replace(/\/$/, '')
-   const url = `${publicOrigin}${window.location.pathname}?consumer=1&batch=${encodeURIComponent(batchId)}&chain=${CHAIN_ID}&contract=${CONTRACT_ADDRESS}`
+  const url = `${publicOrigin}/consumer?consumer=1&batch=${encodeURIComponent(batchId)}&chain=${CHAIN_ID}&contract=${CONTRACT_ADDRESS}`
   const canvasId = `organictrace-qr-${batchId}`
 
   function saveQRCode() {
@@ -34,9 +33,9 @@ export default function BatchQRCode({ batchId }) {
       <div>
         <span className="step-tag">CONSUMER VERIFICATION</span>
         <h3>Batch #{batchId} QR code</h3>
-        <p>Scan to open the product's public history and certificate status.</p>
+        <p>Scan to open the product's dedicated consumer verification page.</p>
         <div className="qr-actions">
-          <a className="qr-link" href={url} target="_blank" rel="noopener noreferrer">Open consumer page ↗</a>
+          <a className="qr-link" href={url} target="_blank" rel="noopener noreferrer">Open clean consumer page ↗</a>
           <button type="button" className="qr-small-button" onClick={copyLink}>Copy link</button>
           <button type="button" className="qr-small-button" onClick={saveQRCode}>Download PNG</button>
         </div>

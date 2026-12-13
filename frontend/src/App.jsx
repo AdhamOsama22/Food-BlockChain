@@ -220,6 +220,9 @@ function App() {
   // New: result of comparing the IPFS PDF with the blockchain hash.
   const [verification, setVerification] = useState(null)
   const [verifying, setVerifying] = useState(false)
+  const [selectedVerificationPdf, setSelectedVerificationPdf] = useState(null)
+  const [threeWayVerification, setThreeWayVerification] = useState(null)
+  const [comparingCertificates, setComparingCertificates] = useState(false)
 
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
@@ -948,6 +951,8 @@ function App() {
     setMessage('')
     setCertificateDetails(null)
     setVerification(null)
+    setSelectedVerificationPdf(null)
+    setThreeWayVerification(null)
     setLoading(true)
 
     try {
@@ -1033,6 +1038,70 @@ function App() {
       })
     } finally {
       setVerifying(false)
+    }
+  }
+
+  async function compareCertificateCopies() {
+    if (!certificateDetails || !selectedVerificationPdf) return
+    setThreeWayVerification(null)
+    setComparingCertificates(true)
+
+    try {
+      const { cid, hash, batchId } = certificateDetails
+      if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) {
+        throw new Error('The recorded blockchain SHA-256 hash is invalid.')
+      }
+      if (!/^[a-zA-Z0-9]{46,100}$/.test(cid)) {
+        throw new Error('Invalid IPFS CID recorded on blockchain.')
+      }
+      if (!selectedVerificationPdf.name.toLowerCase().endsWith('.pdf') ||
+          selectedVerificationPdf.size > 10 * 1024 * 1024 ||
+          selectedVerificationPdf.size === 0) {
+        throw new Error('Select a PDF file up to 10 MB.')
+      }
+      // Avoid using a stale certificate after a wallet/network switch.
+      const chainCertificate = await contract.getCertificate(BigInt(batchId))
+      const currentHash = chainCertificate.fileHash ?? chainCertificate[2]
+      const currentCid = chainCertificate.ipfsCid ?? chainCertificate[1]
+      if (currentHash.toLowerCase() !== hash.toLowerCase() || currentCid !== cid) {
+        throw new Error('This certificate was updated. Look up the batch again before verification.')
+      }
+
+      const fileBytes = await selectedVerificationPdf.arrayBuffer()
+      if (new TextDecoder().decode(fileBytes.slice(0, 5)) !== '%PDF-') {
+        throw new Error('The selected file is not a valid PDF.')
+      }
+      const uploadedHash = await hashArrayBuffer(fileBytes)
+      const gatewayUrl = `https://teal-fantastic-fowl-808.mypinata.cloud/ipfs/${encodeURIComponent(cid)}`
+      let pinataHash = null
+      let gatewayError = ''
+      try {
+        const response = await fetch(gatewayUrl, { cache: 'no-store' })
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const pinataBytes = await response.arrayBuffer()
+        if (new TextDecoder().decode(pinataBytes.slice(0, 5)) !== '%PDF-') {
+          throw new Error('Gateway returned content that is not a PDF')
+        }
+        pinataHash = await hashArrayBuffer(pinataBytes)
+      } catch (gatewayFailure) {
+        gatewayError = `Unable to retrieve the Pinata PDF: ${gatewayFailure.message}`
+      }
+      const expected = currentHash.toLowerCase()
+      setThreeWayVerification({
+        blockchainHash: currentHash,
+        pinataHash,
+        uploadedHash,
+        pinataMatchesBlockchain: pinataHash === null ? null : pinataHash.toLowerCase() === expected,
+        uploadedMatchesBlockchain: uploadedHash.toLowerCase() === expected,
+        uploadedMatchesPinata: pinataHash === null ? null : uploadedHash.toLowerCase() === pinataHash.toLowerCase(),
+        gatewayError,
+        fileName: selectedVerificationPdf.name,
+        batchId
+      })
+    } catch (comparisonError) {
+      setThreeWayVerification({ error: comparisonError.message })
+    } finally {
+      setComparingCertificates(false)
     }
   }
 
@@ -1290,6 +1359,42 @@ function App() {
                     <a className="external-link" href={`https://teal-fantastic-fowl-808.mypinata.cloud/ipfs/${encodeURIComponent(certificateDetails.cid)}`} target="_blank" rel="noopener noreferrer">View PDF</a>
                     <button type="button" className="button-outline" onClick={verifyPdfIntegrity} disabled={verifying}>{verifying ? 'Verifying…' : 'Verify PDF integrity'}</button>
                     {verification && <p role="status" className={verification.status === 'match' ? 'success-message' : 'error-message'}>{verification.status === 'match' ? 'Document matches its blockchain hash.' : verification.status === 'mismatch' ? 'Document does not match its blockchain hash.' : verification.message}</p>}
+                    <div className="certificate-three-way" style={{ marginTop: '1.25rem', borderTop: '1px solid #d7e2dc', paddingTop: '1rem' }}>
+                      <h3>Verify a PDF</h3>
+                      <p className="card-description">Check a certificate against the blockchain and the stored PDF.</p>
+                      <label className="field">
+                        <span>Select PDF</span>
+                        <input type="file" accept="application/pdf,.pdf" onChange={event => {
+                          setSelectedVerificationPdf(event.target.files?.[0] || null)
+                          setThreeWayVerification(null)
+                        }} />
+                      </label>
+                      <button className="button-outline" type="button" onClick={compareCertificateCopies} disabled={!selectedVerificationPdf || comparingCertificates || loading || !contract}>
+                        {comparingCertificates ? 'Comparing…' : 'Verify PDF'}
+                      </button>
+                      {threeWayVerification?.error && <p className="error-message" role="alert">{threeWayVerification.error}</p>}
+                      {threeWayVerification && !threeWayVerification.error && (
+                        <div className="certificate-three-way-results" role="status" aria-live="polite" style={{ marginTop: '1rem', overflowWrap: 'anywhere' }}>
+                          <p><strong>Batch #{threeWayVerification.batchId} — {threeWayVerification.fileName}</strong></p>
+                          <div className="detail-list">
+                            <div><span>Blockchain hash</span><code>{threeWayVerification.blockchainHash}</code></div>
+                            <div><span>Stored PDF hash</span><code>{threeWayVerification.pinataHash || 'Unavailable'}</code></div>
+                            <div><span>Selected PDF hash</span><code>{threeWayVerification.uploadedHash}</code></div>
+                          </div>
+                          <p className={threeWayVerification.pinataMatchesBlockchain === true ? 'success-message' : threeWayVerification.pinataMatchesBlockchain === false ? 'error-message' : 'card-description'}>
+                            Blockchain and stored PDF: {threeWayVerification.pinataMatchesBlockchain === null ? 'Unavailable' : threeWayVerification.pinataMatchesBlockchain ? 'Match ✓' : 'Mismatch ✗'}
+                          </p>
+                          <p className={threeWayVerification.uploadedMatchesBlockchain ? 'success-message' : 'error-message'}>
+                            Blockchain and selected PDF: {threeWayVerification.uploadedMatchesBlockchain ? 'Match ✓' : 'Mismatch ✗'}
+                          </p>
+                          <p className={threeWayVerification.uploadedMatchesPinata === true ? 'success-message' : threeWayVerification.uploadedMatchesPinata === false ? 'error-message' : 'card-description'}>
+                            Stored PDF and selected PDF: {threeWayVerification.uploadedMatchesPinata === null ? 'Unavailable' : threeWayVerification.uploadedMatchesPinata ? 'Match ✓' : 'Mismatch ✗'}
+                          </p>
+                          {threeWayVerification.gatewayError && <p className="error-message">{threeWayVerification.gatewayError}</p>}
+                          <p className="card-description">Matching hashes confirms file integrity, not the authenticity of the issuer.</p>
+                        </div>
+                      )}
+                    </div>
                   </section>}
                 </div>
               </div>
