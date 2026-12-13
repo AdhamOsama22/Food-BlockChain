@@ -2,10 +2,14 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
 
-const params = new URLSearchParams(window.location.search)
-const isConsumer = window.location.pathname.replace(/\/+$/, '') === '/consumer' || params.get('consumer') === '1'
+const url = new URL(window.location.href)
+const path = url.pathname.replace(/\/+$/, '')
+const hasLegacyConsumerLink = path !== '/consumer' && url.searchParams.get('consumer') === '1'
 
-if (isConsumer) {
+if (hasLegacyConsumerLink) {
+  url.pathname = '/consumer'
+  window.location.replace(url.toString())
+} else if (path === '/consumer') {
   import('./consumer/ConsumerSite.jsx').then(({ default: ConsumerSite }) => {
     createRoot(document.getElementById('root')).render(
       <StrictMode><ConsumerSite /></StrictMode>
