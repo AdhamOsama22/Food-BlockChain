@@ -63,7 +63,11 @@ const allowedOrigins = [
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 10 * 1024 * 1024
+    fileSize: 10 * 1024 * 1024,
+    files: 1,
+    fields: 4,
+    fieldSize: 2048,
+    parts: 5
   },
   fileFilter: (req, file, callback) => {
     const isPdf =
@@ -249,108 +253,146 @@ app.put('/api/participants', requireLocalOrigin, async (req, res) => {
   }
 })
 
-// Upload a certificate PDF to Pinata. (Existing behavior preserved.)
-app.post('/upload', (req, res, next) => {
-  const origin = req.headers.origin
+// Certificate PDFs are uploaded only after a short-lived signed challenge.
+// The SHA-256 digest, batch ID, and upload purpose are bound to that signature.
+// Browser Origin checks are a second layer, NOT proof of wallet authorization.
+const pdfUploadChallenges = new Map()
+const pdfUploadRateLimits = new Map()
+const PDF_UPLOAD_WINDOW_MS = 60 * 60 * 1000
+const PDF_UPLOAD_MAX_CHALLENGES = 30
+const PDF_UPLOAD_MAX_FILES = 12
 
-  if (!allowedOrigins.includes(origin)) {
-    return res.status(403).json({
-      error: 'Origin not allowed.'
-    })
+function allowPdfRequest(req, res, next) {
+  const now = Date.now()
+  const key = `${req.ip || req.socket.remoteAddress || 'unknown'}:${req.path.includes('challenge') ? 'challenge' : 'file'}`
+  const limit = req.path.includes('challenge') ? PDF_UPLOAD_MAX_CHALLENGES : PDF_UPLOAD_MAX_FILES
+  for (const [entryKey, entry] of pdfUploadRateLimits) {
+    if (entry.resetAt <= now) pdfUploadRateLimits.delete(entryKey)
   }
-
+  const entry = pdfUploadRateLimits.get(key) || { count: 0, resetAt: now + PDF_UPLOAD_WINDOW_MS }
+  if (entry.count >= limit) {
+    res.setHeader('Retry-After', String(Math.max(1, Math.ceil((entry.resetAt - now) / 1000))))
+    return res.status(429).json({ error: 'Too many upload requests. Try again later.' })
+  }
+  entry.count++
+  pdfUploadRateLimits.set(key, entry)
   next()
-}, upload.single('file'), async (req, res) => {
+}
+
+async function checkPdfUploader(batchId, walletAddress, purpose) {
+  const batch = await verifiedBatch(batchId)
+  const signer = getAddress(walletAddress).toLowerCase()
+  if (purpose === 'farmer') {
+    if (batch.farmer.toLowerCase() !== signer) {
+      throw new Error('Only the farmer who registered this batch may submit its certificate PDF.')
+    }
+  } else if (purpose === 'certifier') {
+    const role = await rolesContract.CERTIFIER_ROLE()
+    if (!await rolesContract.hasRole(role, signer)) {
+      throw new Error('Only a wallet with the on-chain Certifier role may upload this PDF.')
+    }
+  } else {
+    throw new Error('Invalid upload purpose.')
+  }
+  return signer
+}
+
+app.post('/api/certificate-upload/challenge', requireLocalOrigin, allowPdfRequest, async (req, res) => {
   try {
-    const jwt = process.env.PINATA_JWT
-
-    if (!jwt) {
-      return res.status(500).json({
-        error: 'PINATA_JWT is missing from the .env file.'
-      })
+    const { batchId, walletAddress, purpose, fileHash } = req.body || {}
+    if (!/^[1-9]\d*$/.test(String(batchId)) || !validAddress(walletAddress) ||
+        !['farmer', 'certifier'].includes(purpose) ||
+        typeof fileHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(fileHash)) {
+      return res.status(400).json({ error: 'Valid batch, wallet, purpose, and PDF SHA-256 are required.' })
     }
-
-    if (!req.file) {
-      return res.status(400).json({
-        error: 'Please select a PDF file.'
-      })
+    let signer
+    try {
+      signer = await checkPdfUploader(String(batchId), walletAddress, purpose)
+    } catch (error) {
+      if (/does not exist|invalid batch/i.test(error.message)) return res.status(400).json({ error: 'Batch does not exist.' })
+      if (/Only/.test(error.message)) return res.status(403).json({ error: error.message })
+      throw error
     }
-
-    // Confirm the file begins with the PDF signature.
-    const signature = req.file.buffer
-      .subarray(0, 5)
-      .toString()
-
-    if (signature !== '%PDF-') {
-      return res.status(400).json({
-        error: 'Invalid PDF file.'
-      })
+    const now = Date.now()
+    for (const [key, challenge] of pdfUploadChallenges) {
+      if (challenge.expires <= now) pdfUploadChallenges.delete(key)
     }
-
-    const formData = new FormData()
-
-    const pdf = new Blob(
-      [req.file.buffer],
-      { type: 'application/pdf' }
-    )
-
-    formData.append(
-      'file',
-      pdf,
-      req.file.originalname
-    )
-
-    formData.append('network', 'public')
-
-    const response = await fetch(
-      'https://uploads.pinata.cloud/v3/files',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${jwt}`
-        },
-        body: formData
-      }
-    )
-
-    const result = await response.json()
-
-    if (!response.ok) {
-      console.error(
-        'Pinata upload failed:',
-        response.status,
-        result
-      )
-
-      return res.status(502).json({
-        error: 'Pinata rejected the upload. Check your JWT and permissions.'
-      })
-    }
-
-    const cid = result.data?.cid
-
-    if (!cid) {
-      return res.status(502).json({
-        error: 'Pinata did not return a CID.'
-      })
-    }
-
-    console.log(
-      'PDF uploaded successfully:',
-      req.file.originalname
-    )
-
-    res.json({
-      success: true,
-      cid
-    })
-
+    const nonce = randomBytes(24).toString('hex')
+    const expires = now + CHALLENGE_LIFETIME_MS
+    const normalizedHash = fileHash.toLowerCase()
+    const message = [
+      'OrganicTrace authorized certificate PDF upload',
+      `Chain: ${CHAIN_ID}`,
+      `Contract: ${CONTRACT_ADDRESS.toLowerCase()}`,
+      `Batch: ${batchId}`,
+      `Purpose: ${purpose}`,
+      `Signer: ${signer}`,
+      `PDF SHA-256: ${normalizedHash}`,
+      `Nonce: ${nonce}`,
+      `Expires: ${new Date(expires).toISOString()}`
+    ].join('\n')
+    pdfUploadChallenges.set(nonce, { signer, batchId: String(batchId), purpose, hash: normalizedHash, expires, message })
+    res.setHeader('Cache-Control', 'no-store')
+    res.json({ nonce, message })
   } catch (error) {
-    console.error('Upload error:', error.message)
+    console.error('PDF upload authorization:', error.message)
+    res.status(503).json({ error: 'Cannot verify upload permission on Sepolia.' })
+  }
+})
 
-    res.status(500).json({
-      error: 'PDF upload failed.'
+app.post('/upload', requireLocalOrigin, allowPdfRequest, upload.single('file'), async (req, res) => {
+  try {
+    const { nonce, signature, batchId, purpose } = req.body || {}
+    if (typeof nonce !== 'string' || typeof signature !== 'string' ||
+        typeof batchId !== 'string' || typeof purpose !== 'string') {
+      return res.status(401).json({ error: 'Signed upload authorization is required.' })
+    }
+    const challenge = pdfUploadChallenges.get(nonce)
+    if (!challenge) return res.status(401).json({ error: 'Upload challenge is missing or already used.' })
+    // Every challenge is one-use, even when signature / file verification fails.
+    pdfUploadChallenges.delete(nonce)
+    if (challenge.expires <= Date.now() || challenge.batchId !== batchId || challenge.purpose !== purpose) {
+      return res.status(401).json({ error: 'Upload challenge expired or does not match this request.' })
+    }
+    let recovered
+    try { recovered = verifyMessage(challenge.message, signature).toLowerCase() } catch { /* invalid signature */ }
+    if (recovered !== challenge.signer) {
+      return res.status(403).json({ error: 'Invalid MetaMask signature.' })
+    }
+    if (!req.file || req.file.buffer.subarray(0, 5).toString() !== '%PDF-') {
+      return res.status(400).json({ error: 'Please select a valid PDF file.' })
+    }
+    const actualHash = `0x${sha256(req.file.buffer)}`
+    if (actualHash !== challenge.hash) {
+      return res.status(400).json({ error: 'PDF bytes do not match the signed SHA-256 hash.' })
+    }
+    // The wallet's authorization must still be valid when the upload is performed.
+    try {
+      const currentSigner = await checkPdfUploader(batchId, challenge.signer, purpose)
+      if (currentSigner !== challenge.signer) return res.status(403).json({ error: 'Signer does not match.' })
+    } catch (error) {
+      if (/Only/.test(error.message)) return res.status(403).json({ error: error.message })
+      throw error
+    }
+    const jwt = process.env.PINATA_JWT
+    if (!jwt) return res.status(503).json({ error: 'Pinata is not configured on the server.' })
+    const formData = new FormData()
+    formData.append('file', new Blob([req.file.buffer], { type: 'application/pdf' }), req.file.originalname)
+    formData.append('network', 'public')
+    const response = await fetch('https://uploads.pinata.cloud/v3/files', {
+      method: 'POST', headers: { Authorization: `Bearer ${jwt}` }, body: formData
     })
+    if (!response.ok) {
+      console.error('Pinata PDF upload rejected:', response.status)
+      return res.status(502).json({ error: 'Pinata rejected the PDF upload.' })
+    }
+    const result = await response.json()
+    if (!result.data?.cid) return res.status(502).json({ error: 'Pinata did not return a CID.' })
+    res.setHeader('Cache-Control', 'no-store')
+    res.json({ success: true, cid: result.data.cid, hash: actualHash })
+  } catch (error) {
+    console.error('Certificate PDF upload:', error.message)
+    res.status(503).json({ error: 'Could not complete the PDF upload. Please retry.' })
   }
 })
 

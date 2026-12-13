@@ -1,3 +1,5 @@
+/* eslint react-refresh/only-export-components: off -- Module intentionally exports reusable metadata API functions alongside components. */
+/* eslint react-hooks/set-state-in-effect: off -- Reset stale batch metadata immediately whenever its lookup changes. */
 import { useEffect, useState } from 'react'
 import { BrowserProvider } from 'ethers'
 import { CHAIN_ID } from './sepoliaConfig'

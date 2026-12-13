@@ -1,3 +1,4 @@
+/* eslint no-unused-vars: off -- Legacy certificate form helpers remain during migration to the signed Farmer/Certifier certificate workflow; remove only after an integration test confirms the new flow. */
 
 import { useEffect, useState } from 'react'
 import { BrowserProvider, Contract, isAddress } from 'ethers'
@@ -5,7 +6,7 @@ import contractArtifact from './contract/OrganicFoodTraceability.json'
 import BatchQRCode from './BatchQRCode'
 import BatchMetadataEditor, { BatchMetadataView, BatchMetadataSummary, fetchBatchMetadata, saveSignedMetadata, imageSha256 } from './BatchMetadata'
 import PublicConsumer from './PublicConsumer'
-import { CertifierReview, submitFarmerCertificate, CertificateUploadRetry } from './CertificateWorkflow'
+import { CertifierReview, submitFarmerCertificate, CertificateUploadRetry, uploadAuthorizedCertificatePdf } from './CertificateWorkflow'
 import BlockchainExplorer from './BlockchainExplorer'
 import ProcessingStage from './ProcessingStage'
 import { PROCESSING_ADDRESS, PROCESSING_ABI, processingConfigured } from './processingConfig.js'
@@ -793,29 +794,10 @@ function App() {
     setUploadedHash('')
 
     try {
-      const formData = new FormData()
-      formData.append('file', certificateFile)
-
-      const response = await fetch(`${(import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '' : 'http://127.0.0.1:3001')).replace(/\/$/, '')}/upload`, {
-        method: 'POST',
-        body: formData
-      })
-
-      let result
-      try {
-        result = await response.json()
-      } catch {
-        throw new Error('Upload server returned an invalid response.')
+      if (!/^[1-9]\d*$/.test(certificateBatchId.trim())) {
+        throw new Error('Enter the existing Batch ID before uploading its certificate PDF.')
       }
-
-      if (!response.ok) {
-        throw new Error(result.error || `Upload failed (HTTP ${response.status}).`)
-      }
-
-      if (!result.cid || !/^[a-zA-Z0-9]{46,100}$/.test(result.cid)) {
-        throw new Error('Pinata did not return a valid IPFS CID.')
-      }
-
+      const result = await uploadAuthorizedCertificatePdf(certificateBatchId.trim(), certificateFile, 'certifier')
       setCertificateCid(result.cid)
       setUploadedHash(certificateHash)
       setMessage('PDF uploaded to Pinata successfully! CID filled automatically.')

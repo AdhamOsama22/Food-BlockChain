@@ -1,3 +1,4 @@
+/* eslint react-hooks/set-state-in-effect: off -- Reset verification indicator to checking when shipment changes, never show stale verification. */
 import { useEffect, useState } from 'react'
 import { shipmentIntegrityConfigured, verifyShipmentIntegrity } from './shipmentIntegrity.js'
 

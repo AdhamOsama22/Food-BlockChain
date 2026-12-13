@@ -164,7 +164,7 @@ export async function getBatchEvents(iface, batchId, contract = CONTRACT_ADDRESS
   } catch (error) {
     errors.push(`Explorer transactions: ${error.message}`)
     if (found.size) return ordered(found)
-    throw new Error(`Cannot retrieve batch events. ${errors.join(' | ')}`)
+    throw new Error(`Cannot retrieve batch events. ${errors.join(' | ')}`, { cause: error })
   }
 
   const candidates = []

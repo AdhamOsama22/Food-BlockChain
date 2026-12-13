@@ -1,3 +1,4 @@
+/* eslint react-refresh/only-export-components: off -- Certificate upload helpers are intentionally shared exports alongside review components. */
 import { useState } from 'react'
 import { BrowserProvider } from 'ethers'
 import { saveSignedMetadata } from './BatchMetadata'
@@ -5,22 +6,54 @@ import { CHAIN_ID } from './sepoliaConfig'
 
 const API = (import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '' : 'http://127.0.0.1:3001')).replace(/\/$/, '')
 
-/** Farmer provides only the actual PDF; certifier supplies certification details. */
-export async function submitFarmerCertificate(batchId, file) {
+/** Upload a PDF only after MetaMask signs its batch-specific SHA-256 digest.
+ * Farmer may upload their own batch's PDF; a Certifier can upload for a batch.
+ */
+export async function uploadAuthorizedCertificatePdf(batchId, file, purpose = 'farmer') {
+  if (!/^[1-9]\d*$/.test(String(batchId)) || !['farmer', 'certifier'].includes(purpose)) {
+    throw new Error('Select an existing batch and a valid upload role.')
+  }
   if (!file || file.size > 10 * 1024 * 1024 || !file.name.toLowerCase().endsWith('.pdf')) {
     throw new Error('Select a certificate PDF up to 10 MB.')
   }
   const bytes = await file.arrayBuffer()
-  const header = new TextDecoder().decode(bytes.slice(0, 5))
-  if (header !== '%PDF-') throw new Error('Invalid PDF document.')
+  if (new TextDecoder().decode(bytes.slice(0, 5)) !== '%PDF-') {
+    throw new Error('Invalid PDF document.')
+  }
   const digest = await crypto.subtle.digest('SHA-256', bytes)
   const hash = '0x' + [...new Uint8Array(digest)].map(x => x.toString(16).padStart(2, '0')).join('')
-  const data = new FormData()
-  data.append('file', file)
-  const response = await fetch(`${API}/upload`, { method: 'POST', body: data })
+  if (!window.ethereum) throw new Error('Connect MetaMask to authorize the PDF upload.')
+  const provider = new BrowserProvider(window.ethereum)
+  if ((await provider.getNetwork()).chainId !== CHAIN_ID) throw new Error('Switch MetaMask to Sepolia.')
+  const signer = await provider.getSigner()
+  const walletAddress = await signer.getAddress()
+
+  const challengeResponse = await fetch(`${API}/api/certificate-upload/challenge`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ batchId: String(batchId), walletAddress, purpose, fileHash: hash })
+  })
+  const challenge = await challengeResponse.json()
+  if (!challengeResponse.ok) throw new Error(challenge.error || 'Upload permission denied.')
+  const signature = await signer.signMessage(challenge.message)
+  const form = new FormData()
+  form.append('nonce', challenge.nonce)
+  form.append('signature', signature)
+  form.append('batchId', String(batchId))
+  form.append('purpose', purpose)
+  form.append('file', file)
+  const response = await fetch(`${API}/upload`, { method: 'POST', body: form })
   const uploaded = await response.json()
   if (!response.ok) throw new Error(uploaded.error || 'Certificate PDF upload failed.')
-  await saveSignedMetadata(batchId, 'certSubmission', { cid: uploaded.cid, hash })
+  if (!uploaded.cid || uploaded.hash !== hash) {
+    throw new Error('Upload response did not match the authorized PDF.')
+  }
+  return { cid: uploaded.cid, hash }
+}
+
+/** Farmer submits their PDF for Certifier review through signed MongoDB metadata. */
+export async function submitFarmerCertificate(batchId, file) {
+  const { cid, hash } = await uploadAuthorizedCertificatePdf(batchId, file, 'farmer')
+  await saveSignedMetadata(batchId, 'certSubmission', { cid, hash })
 }
 
 function ReviewItem({ item, contract, onApproved, busy, setBusy }) {

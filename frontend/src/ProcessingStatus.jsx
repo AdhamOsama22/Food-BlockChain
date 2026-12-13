@@ -1,3 +1,4 @@
+/* eslint react-hooks/set-state-in-effect: off -- Clear previous batch record before loading a different batch. */
 import { useEffect, useState } from 'react'
 import { loadProcessing, PROCESSING_ADDRESS, processingConfigured } from './processingConfig.js'
 

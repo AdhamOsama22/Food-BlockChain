@@ -1,10 +1,11 @@
+/* eslint react-hooks/set-state-in-effect: off -- Explorer intentionally refreshes on mount and resets async history/loading state when the requested batch changes. */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Contract, Interface, JsonRpcProvider, formatEther, id as keccakId } from 'ethers'
 import { walletDisplay, PARTICIPANTS_UPDATED, loadParticipantNames } from './participantNames'
 
 // Present participant names cleanly; retain wallet addresses in the technical explorer.
 const participantDisplay = address => walletDisplay(address).replace(/\s*\(MongoDB label\)/gi, '')
-import { PUBLIC_RPC_URL, CHAIN_ID, getEventStartBlock } from './sepoliaConfig'
+import { PUBLIC_RPC_URL, CHAIN_ID } from './sepoliaConfig'
 import { getBatchEvents } from './verifiedBatchEvents'
 import { loadProcessing, processingConfigured, PROCESSING_ADDRESS } from './processingConfig.js'
 import './BlockchainExplorerDashboard.css'
